@@ -19,36 +19,23 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup .NET 8 SDK
-        uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: '8.0.x'
-
-      - name: Restore dependencies
-        run: dotnet restore AwakeDog.sln
-
-      - name: Build solution
-        run: dotnet build AwakeDog.sln -c Release --no-restore
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
 
       - name: Run unit tests
-        run: dotnet test tests/AwakeDog.Tests/AwakeDog.Tests.csproj -c Release --no-build --verbosity normal
+        run: cargo test --verbose
 
-      - name: Publish single-file Windows x64 executable
-        run: >
-          dotnet publish src/AwakeDog/AwakeDog.csproj
-          -c Release
-          -r win-x64
-          --self-contained true
-          -p:PublishSingleFile=true
-          -p:IncludeNativeLibrariesForSelfExtract=true
-          -p:EnableCompressionInSingleFile=true
-          -p:DebugType=none
-          -p:DebugSymbols=false
-          -o publish/win-x64
+      - name: Build native Windows x64 release executable
+        run: cargo build --release
 
-      - name: Package zip archive
+      - name: Verify executable size and package artifact
         shell: pwsh
-        run: Compress-Archive -Path publish/win-x64/AwakeDog.exe, LICENSE, README.md -DestinationPath publish/AwakeDog-win-x64.zip
+        run: |
+          New-Item -ItemType Directory -Force -Path publish/win-x64 | Out-Null
+          Copy-Item target/release/AwakeDog.exe publish/win-x64/AwakeDog.exe
+          $sizeKB = [math]::Round((Get-Item publish/win-x64/AwakeDog.exe).Length / 1KB, 1)
+          Write-Host "AwakeDog.exe size: $sizeKB KB"
+          Compress-Archive -Path publish/win-x64/AwakeDog.exe, LICENSE, README.md -DestinationPath publish/AwakeDog-win-x64.zip
 
       - name: Upload Windows build artifact
         uses: actions/upload-artifact@v4
