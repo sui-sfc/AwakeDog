@@ -24,9 +24,17 @@
   - **スリープ防止** と **Discord 通知** のそれぞれを、タスクトレイの右クリックメニューまたは設定画面の上部ボタンから、いつでもワンクリックでオン／オフできます。
   - たとえば「スリープ防止は続けたまま Discord 通知だけ止める」「対象アプリは開いたままスリープ防止を一時オフにする」といった操作がすぐに行えます。
 
+## ダウンロード
+
+Windows 向けの最新バージョンは以下からダウンロードできます。
+
+- **[AwakeDog.exe をダウンロード（最新版）](https://github.com/sui-sfc/AwakeDog/releases/latest/download/AwakeDog.exe)**
+- **[AwakeDog-win-x64.zip をダウンロード（最新版）](https://github.com/sui-sfc/AwakeDog/releases/latest/download/AwakeDog-win-x64.zip)**
+- [すべてのリリース一覧を見る (Releases)](https://github.com/sui-sfc/AwakeDog/releases)
+
 ## 使い方
 
-1. `AwakeDog.exe` を起動します（初回起動時は設定画面が開きます）。
+1. ダウンロードした `AwakeDog.exe` を起動します（初回起動時は設定画面が開きます）。
 2. **「監視対象アプリ・スリープ設定」** で、スリープを防ぎたいアプリを手入力または **「実行中から選択...」** から追加します。
 3. **「Discord Webhook 通知設定」** で Discord の Webhook URL と通知間隔（デフォルト 30 分）を入力し、**「テスト通知を送信」** で確認します。
 4. **「保存して適用」** をクリックし、ウィンドウを閉じる（または **「トレイにしまう」**）とタスクトレイで常駐監視が始まります。
