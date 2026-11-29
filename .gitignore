@@ -1,21 +1,9 @@
-## .NET / Visual Studio
-bin/
-obj/
-publish/
-*.user
-*.suo
-*.userosscache
-*.sln.docstates
-.vs/
-TestResults/
-*.trx
-*.coverage
-*.coveragexml
-
-## OS / Editors
+/target/
+/publish/
+**/*.rs.bk
+*.pdb
+*.exe
 .DS_Store
 Thumbs.db
 .idea/
 .vscode/
-*.swp
-*~
