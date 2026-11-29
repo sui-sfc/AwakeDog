@@ -26,15 +26,21 @@
 
 ## ダウンロード
 
-Windows 向けの最新バージョンは以下からダウンロードできます。
+Windows 向けの最新バージョンは以下からダウンロードできます（ブラウザの警告を避けやすい ZIP 版の利用を推奨します）。
 
-- **[AwakeDog.exe をダウンロード（最新版）](https://github.com/sui-sfc/AwakeDog/releases/latest/download/AwakeDog.exe)**
-- **[AwakeDog-win-x64.zip をダウンロード（最新版）](https://github.com/sui-sfc/AwakeDog/releases/latest/download/AwakeDog-win-x64.zip)**
+- **[AwakeDog-win-x64.zip をダウンロード（推奨・最新版）](https://github.com/sui-sfc/AwakeDog/releases/latest/download/AwakeDog-win-x64.zip)**
+- [AwakeDog.exe を直接ダウンロード（最新版）](https://github.com/sui-sfc/AwakeDog/releases/latest/download/AwakeDog.exe)
+- [SHA-256 チェックサム (SHA256SUMS.txt)](https://github.com/sui-sfc/AwakeDog/releases/latest/download/SHA256SUMS.txt)
 - [すべてのリリース一覧を見る (Releases)](https://github.com/sui-sfc/AwakeDog/releases)
+
+> [!NOTE]
+> 本ソフトは個人開発のオープンソースアプリであり有償のコード署名証明書を持たないため、ダウンロード時や初回起動時にブラウザまたは Windows SmartScreen の確認画面が表示される場合があります。
+> - **Edge / Chrome でブロックされた場合**: ダウンロード一覧のメニュー（`...`）から **「保存」→「保持する」** を選択してください。
+> - **起動時に「Windows によって PC が保護されました」が出た場合**: **「詳細情報」→「実行」** を選択してください。
 
 ## 使い方
 
-1. ダウンロードした `AwakeDog.exe` を起動します（初回起動時は設定画面が開きます）。
+1. ダウンロードした ZIP を展開し、`AwakeDog.exe` を起動します（初回起動時は設定画面が開きます）。
 2. **「監視対象アプリ・スリープ設定」** で、スリープを防ぎたいアプリを手入力または **「実行中から選択...」** から追加します。
 3. **「Discord Webhook 通知設定」** で Discord の Webhook URL と通知間隔（デフォルト 30 分）を入力し、**「テスト通知を送信」** で確認します。
 4. **「保存して適用」** をクリックし、ウィンドウを閉じる（または **「トレイにしまう」**）とタスクトレイで常駐監視が始まります。
