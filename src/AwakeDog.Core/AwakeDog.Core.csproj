@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <AssemblyName>AwakeDog.Core</AssemblyName>
+    <RootNamespace>AwakeDog.Core</RootNamespace>
+    <Version>1.0.0</Version>
+    <Authors>sui</Authors>
+    <Product>AwakeDog</Product>
+    <Description>Core process monitoring, sleep prevention orchestration, and Discord Webhook notification logic for AwakeDog.</Description>
+  </PropertyGroup>
+
+</Project>
