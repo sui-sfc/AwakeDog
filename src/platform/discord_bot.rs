@@ -47,6 +47,7 @@ pub enum BotGatewaySignal {
 
 pub struct DiscordBotRunner {
     token: String,
+    allowed_guild_ids: Vec<String>,
     stop_flag: Arc<AtomicBool>,
     active_ws: Arc<AtomicIsize>,
     handle: Option<JoinHandle<()>>,
@@ -55,6 +56,7 @@ pub struct DiscordBotRunner {
 impl DiscordBotRunner {
     pub fn start(
         raw_token: &str,
+        allowed_guild_ids: Vec<String>,
         tray_hwnd: HWND,
         notify_msg: u32,
         signal_tx: Sender<BotGatewaySignal>,
@@ -64,6 +66,7 @@ impl DiscordBotRunner {
         let active_ws = Arc::new(AtomicIsize::new(0));
 
         let t_token = token.clone();
+        let t_guilds = allowed_guild_ids.clone();
         let t_stop = Arc::clone(&stop_flag);
         let t_ws = Arc::clone(&active_ws);
         let hwnd_raw = tray_hwnd as isize;
@@ -71,12 +74,21 @@ impl DiscordBotRunner {
         let handle = thread::Builder::new()
             .name("awakedog-bot-gw".to_string())
             .spawn(move || {
-                gateway_loop(&t_token, hwnd_raw, notify_msg, &signal_tx, &t_stop, &t_ws);
+                gateway_loop(
+                    &t_token,
+                    &t_guilds,
+                    hwnd_raw,
+                    notify_msg,
+                    &signal_tx,
+                    &t_stop,
+                    &t_ws,
+                );
             })
             .expect("failed to spawn Discord Bot gateway thread");
 
         Self {
             token,
+            allowed_guild_ids,
             stop_flag,
             active_ws,
             handle: Some(handle),
@@ -85,6 +97,10 @@ impl DiscordBotRunner {
 
     pub fn token(&self) -> &str {
         &self.token
+    }
+
+    pub fn allowed_guild_ids(&self) -> &[String] {
+        &self.allowed_guild_ids
     }
 
     pub fn stop(&mut self) {
@@ -126,6 +142,7 @@ fn emit_signal(
 
 fn gateway_loop(
     token: &str,
+    allowed_guild_ids: &[String],
     hwnd_raw: isize,
     notify_msg: u32,
     signal_tx: &Sender<BotGatewaySignal>,
@@ -145,6 +162,7 @@ fn gateway_loop(
 
         match run_single_session(
             token,
+            allowed_guild_ids,
             hwnd_raw,
             notify_msg,
             signal_tx,
@@ -204,6 +222,7 @@ impl Drop for HandleGuard {
 
 fn run_single_session(
     token: &str,
+    allowed_guild_ids: &[String],
     hwnd_raw: isize,
     notify_msg: u32,
     signal_tx: &Sender<BotGatewaySignal>,
@@ -391,13 +410,20 @@ fn run_single_session(
                 bot_username,
                 ..
             } => {
-                if !*commands_registered && !application_id.is_empty() {
+                if !*commands_registered && !application_id.is_empty() && !allowed_guild_ids.is_empty() {
                     let reg_token = token.to_string();
                     let reg_app_id = application_id.clone();
+                    let reg_guilds = allowed_guild_ids.to_vec();
                     let _ = thread::Builder::new()
                         .name("awakedog-slash-reg".to_string())
                         .spawn(move || {
-                            let _ = winhttp::register_slash_command(&reg_token, &reg_app_id);
+                            for guild_id in reg_guilds {
+                                let _ = winhttp::register_guild_slash_command(
+                                    &reg_token,
+                                    &reg_app_id,
+                                    &guild_id,
+                                );
+                            }
                         });
                     *commands_registered = true;
                 }

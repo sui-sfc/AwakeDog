@@ -91,13 +91,24 @@ impl WebhookNotifier for WinHttpNotifier {
     }
 }
 
-pub fn register_slash_command(bot_token: &str, application_id: &str) -> Result<(), String> {
-    if !is_valid_bot_token(bot_token) || !is_valid_snowflake(application_id) {
-        return Err("Bot Token または Application ID が不正です。".to_string());
+pub fn register_guild_slash_command(
+    bot_token: &str,
+    application_id: &str,
+    guild_id: &str,
+) -> Result<(), String> {
+    if !is_valid_bot_token(bot_token)
+        || !is_valid_snowflake(application_id)
+        || !is_valid_snowflake(guild_id)
+    {
+        return Err("Bot Token / Application ID / サーバー ID が不正です。".to_string());
     }
 
     let auth = format!("Bot {}", normalize_bot_token(bot_token));
-    let path = format!("/api/v10/applications/{}/commands", application_id.trim());
+    let path = format!(
+        "/api/v10/applications/{}/guilds/{}/commands",
+        application_id.trim(),
+        guild_id.trim()
+    );
     let body = build_slash_command_definition();
 
     let (status, resp) = post_json(DISCORD_API_HOST, DISCORD_API_PORT, &path, Some(&auth), &body)?;

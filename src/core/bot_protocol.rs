@@ -22,6 +22,7 @@ pub enum BotAction {
 pub struct DiscordInteraction {
     pub id: String,
     pub token: String,
+    pub guild_id: Option<String>,
     pub user_id: String,
     pub username: String,
     pub action: BotAction,
@@ -141,11 +142,23 @@ pub fn build_heartbeat_payload(last_sequence: Option<u64>) -> String {
     }
 }
 
-pub fn is_user_authorized(user_id: &str, allowed_user_ids: &[String]) -> bool {
-    if allowed_user_ids.is_empty() {
-        return true;
+/// Strictly authorizes a Discord interaction only when BOTH an allowed server (guild)
+/// and an allowed user are configured and match. Empty allowlists or DMs (no guild_id)
+/// are always rejected (fail-closed) so unauthorized operations are ignored.
+pub fn is_interaction_authorized(
+    guild_id: Option<&str>,
+    user_id: &str,
+    allowed_guild_ids: &[String],
+    allowed_user_ids: &[String],
+) -> bool {
+    if allowed_guild_ids.is_empty() || allowed_user_ids.is_empty() {
+        return false;
     }
-    allowed_user_ids.iter().any(|allowed| allowed == user_id)
+    let Some(gid) = guild_id else {
+        return false;
+    };
+    allowed_guild_ids.iter().any(|allowed| allowed == gid)
+        && allowed_user_ids.iter().any(|allowed| allowed == user_id)
 }
 
 pub fn build_ephemeral_text_response(message: &str) -> String {
@@ -244,6 +257,10 @@ pub fn build_update_message_text_response(message: &str) -> String {
 fn parse_interaction(data: &Value) -> Option<DiscordInteraction> {
     let id = data.get("id")?.as_str()?.to_string();
     let token = data.get("token")?.as_str()?.to_string();
+    let guild_id = data
+        .get("guild_id")
+        .and_then(Value::as_str)
+        .map(str::to_string);
     let kind = data.get("type")?.as_u64()?;
 
     let user_obj = data
@@ -304,6 +321,7 @@ fn parse_interaction(data: &Value) -> Option<DiscordInteraction> {
     Some(DiscordInteraction {
         id,
         token,
+        guild_id,
         user_id,
         username,
         action,
@@ -348,6 +366,7 @@ mod tests {
             "d": {
                 "id": "int-1",
                 "token": "tok-1",
+                "guild_id": "555555555555555555",
                 "type": 3,
                 "member": { "user": { "id": "123456789012345678", "username": "sui" } },
                 "data": { "custom_id": "awakedog:sleep_off", "component_type": 2 }
@@ -359,6 +378,7 @@ mod tests {
             GatewayEvent::Interaction(DiscordInteraction {
                 id: "int-1".into(),
                 token: "tok-1".into(),
+                guild_id: Some("555555555555555555".into()),
                 user_id: "123456789012345678".into(),
                 username: "sui".into(),
                 action: BotAction::SleepOff,
@@ -383,6 +403,7 @@ mod tests {
             GatewayEvent::Interaction(DiscordInteraction {
                 id: "int-2".into(),
                 token: "tok-2".into(),
+                guild_id: None,
                 user_id: "987654321098765432".into(),
                 username: "SuiDisplay".into(),
                 action: BotAction::ShutdownAsk,
@@ -391,11 +412,55 @@ mod tests {
     }
 
     #[test]
-    fn checks_user_authorization() {
-        assert!(is_user_authorized("111111111111111111", &[]));
-        let allowed = vec!["111111111111111111".to_string()];
-        assert!(is_user_authorized("111111111111111111", &allowed));
-        assert!(!is_user_authorized("222222222222222222", &allowed));
+    fn enforces_strict_guild_and_user_authorization() {
+        let guilds = vec!["555555555555555555".to_string()];
+        let users = vec!["111111111111111111".to_string()];
+
+        // Both guild and user match -> authorized
+        assert!(is_interaction_authorized(
+            Some("555555555555555555"),
+            "111111111111111111",
+            &guilds,
+            &users
+        ));
+
+        // Empty allowlists -> fail-closed (ignored)
+        assert!(!is_interaction_authorized(
+            Some("555555555555555555"),
+            "111111111111111111",
+            &[],
+            &users
+        ));
+        assert!(!is_interaction_authorized(
+            Some("555555555555555555"),
+            "111111111111111111",
+            &guilds,
+            &[]
+        ));
+
+        // DM (no guild_id) -> ignored
+        assert!(!is_interaction_authorized(
+            None,
+            "111111111111111111",
+            &guilds,
+            &users
+        ));
+
+        // Wrong server -> ignored
+        assert!(!is_interaction_authorized(
+            Some("999999999999999999"),
+            "111111111111111111",
+            &guilds,
+            &users
+        ));
+
+        // Wrong user -> ignored
+        assert!(!is_interaction_authorized(
+            Some("555555555555555555"),
+            "222222222222222222",
+            &guilds,
+            &users
+        ));
     }
 
     #[test]

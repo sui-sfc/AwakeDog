@@ -601,6 +601,7 @@ mod tests {
             discord_webhook_url: WEBHOOK_URL.to_string(),
             discord_bot_token: String::new(),
             discord_channel_id: String::new(),
+            discord_allowed_guild_ids: Vec::new(),
             discord_allowed_user_ids: Vec::new(),
             allow_remote_shutdown: false,
             discord_interval_minutes: interval_minutes,

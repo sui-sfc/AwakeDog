@@ -35,6 +35,7 @@ pub struct AppSettings {
     pub discord_webhook_url: String,
     pub discord_bot_token: String,
     pub discord_channel_id: String,
+    pub discord_allowed_guild_ids: Vec<String>,
     pub discord_allowed_user_ids: Vec<String>,
     pub allow_remote_shutdown: bool,
     pub discord_interval_minutes: u32,
@@ -56,6 +57,7 @@ impl Default for AppSettings {
             discord_webhook_url: String::new(),
             discord_bot_token: String::new(),
             discord_channel_id: String::new(),
+            discord_allowed_guild_ids: Vec::new(),
             discord_allowed_user_ids: Vec::new(),
             allow_remote_shutdown: false,
             discord_interval_minutes: DEFAULT_DISCORD_INTERVAL_MINUTES,
@@ -78,14 +80,8 @@ impl AppSettings {
             }
         }
 
-        let mut seen_users = HashSet::new();
-        let mut allowed_users = Vec::new();
-        for raw_id in &self.discord_allowed_user_ids {
-            let cleaned = raw_id.trim();
-            if is_valid_snowflake(cleaned) && seen_users.insert(cleaned.to_string()) {
-                allowed_users.push(cleaned.to_string());
-            }
-        }
+        let allowed_guilds = normalize_snowflake_vec(&self.discord_allowed_guild_ids);
+        let allowed_users = normalize_snowflake_vec(&self.discord_allowed_user_ids);
 
         Self {
             target_processes: targets,
@@ -99,6 +95,7 @@ impl AppSettings {
             discord_webhook_url: self.discord_webhook_url.trim().to_string(),
             discord_bot_token: normalize_bot_token(&self.discord_bot_token),
             discord_channel_id: self.discord_channel_id.trim().to_string(),
+            discord_allowed_guild_ids: allowed_guilds,
             discord_allowed_user_ids: allowed_users,
             allow_remote_shutdown: self.allow_remote_shutdown,
             discord_interval_minutes: self
@@ -132,8 +129,20 @@ impl AppSettings {
     }
 }
 
+fn normalize_snowflake_vec(raw_ids: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for raw_id in raw_ids {
+        let cleaned = raw_id.trim();
+        if is_valid_snowflake(cleaned) && seen.insert(cleaned.to_string()) {
+            out.push(cleaned.to_string());
+        }
+    }
+    out
+}
+
 #[cfg_attr(not(windows), allow(dead_code))]
-pub fn parse_allowed_user_ids(raw: &str) -> Vec<String> {
+pub fn parse_snowflake_list(raw: &str) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for token in raw.split([',', ';', ' ', '\t', '\r', '\n']) {
@@ -146,7 +155,7 @@ pub fn parse_allowed_user_ids(raw: &str) -> Vec<String> {
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
-pub fn format_allowed_user_ids(ids: &[String]) -> String {
+pub fn format_snowflake_list(ids: &[String]) -> String {
     ids.join(", ")
 }
 
@@ -264,6 +273,11 @@ mod tests {
             discord_webhook_url: "  https://discord.com/api/webhooks/123/abc  ".into(),
             discord_bot_token: "  Bot MTIzNDU2Nzg5MDEyMzQ1Njc4.abcdef.1234567890  ".into(),
             discord_channel_id: "  123456789012345678  ".into(),
+            discord_allowed_guild_ids: vec![
+                "555555555555555555".into(),
+                "bad-guild".into(),
+                "555555555555555555".into(),
+            ],
             discord_allowed_user_ids: vec![
                 "123456789012345678".into(),
                 "invalid".into(),
@@ -290,6 +304,10 @@ mod tests {
         );
         assert_eq!(loaded.discord_channel_id, "123456789012345678");
         assert_eq!(
+            loaded.discord_allowed_guild_ids,
+            vec!["555555555555555555"]
+        );
+        assert_eq!(
             loaded.discord_allowed_user_ids,
             vec!["123456789012345678", "987654321098765432"]
         );
@@ -304,11 +322,11 @@ mod tests {
     }
 
     #[test]
-    fn parses_comma_and_space_separated_user_ids() {
-        let parsed = parse_allowed_user_ids("123456789012345678, 987654321098765432 bad 123456789012345678");
+    fn parses_comma_and_space_separated_snowflake_ids() {
+        let parsed = parse_snowflake_list("123456789012345678, 987654321098765432 bad 123456789012345678");
         assert_eq!(parsed, vec!["123456789012345678", "987654321098765432"]);
         assert_eq!(
-            format_allowed_user_ids(&parsed),
+            format_snowflake_list(&parsed),
             "123456789012345678, 987654321098765432"
         );
     }

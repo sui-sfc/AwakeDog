@@ -26,7 +26,7 @@ use crate::core::discord::{
 };
 use crate::core::matcher;
 use crate::core::settings::{
-    format_allowed_user_ids, parse_allowed_user_ids, AppSettings, DiscordMode,
+    format_snowflake_list, parse_snowflake_list, AppSettings, DiscordMode,
 };
 use crate::core::time_fmt::{format_duration_ja, format_local_hms};
 use crate::platform::discord_bot::BotConnectionState;
@@ -58,17 +58,18 @@ const ID_WEBHOOK_REVEAL_BTN: i32 = 315;
 const ID_BOT_TOKEN_EDIT: i32 = 316;
 const ID_BOT_TOKEN_REVEAL_BTN: i32 = 317;
 const ID_CHANNEL_ID_EDIT: i32 = 318;
-const ID_ALLOWED_USERS_EDIT: i32 = 319;
-const ID_ALLOW_SHUTDOWN_CHK: i32 = 320;
-const ID_DISCORD_INTERVAL_EDIT: i32 = 321;
-const ID_NOTIFY_STATE_CHK: i32 = 322;
-const ID_DEVICE_EDIT: i32 = 323;
-const ID_TEST_BTN: i32 = 324;
+const ID_ALLOWED_GUILDS_EDIT: i32 = 319;
+const ID_ALLOWED_USERS_EDIT: i32 = 320;
+const ID_ALLOW_SHUTDOWN_CHK: i32 = 321;
+const ID_DISCORD_INTERVAL_EDIT: i32 = 322;
+const ID_NOTIFY_STATE_CHK: i32 = 323;
+const ID_DEVICE_EDIT: i32 = 324;
+const ID_TEST_BTN: i32 = 325;
 
-const ID_FOLDER_BTN: i32 = 325;
-const ID_CHECK_NOW_BTN: i32 = 326;
-const ID_SAVE_BTN: i32 = 327;
-const ID_HIDE_BTN: i32 = 328;
+const ID_FOLDER_BTN: i32 = 326;
+const ID_CHECK_NOW_BTN: i32 = 327;
+const ID_SAVE_BTN: i32 = 328;
+const ID_HIDE_BTN: i32 = 329;
 
 static REGISTER_SETTINGS_CLASS: Once = Once::new();
 
@@ -125,6 +126,7 @@ struct SettingsWindowState {
     bot_token_edit_hwnd: HWND,
     reveal_token_btn: HWND,
     channel_id_edit_hwnd: HWND,
+    allowed_guilds_edit_hwnd: HWND,
     allowed_users_edit_hwnd: HWND,
     allow_shutdown_chk_hwnd: HWND,
     discord_interval_edit_hwnd: HWND,
@@ -201,6 +203,7 @@ impl SettingsWindow {
             bot_token_edit_hwnd: null_mut(),
             reveal_token_btn: null_mut(),
             channel_id_edit_hwnd: null_mut(),
+            allowed_guilds_edit_hwnd: null_mut(),
             allowed_users_edit_hwnd: null_mut(),
             allow_shutdown_chk_hwnd: null_mut(),
             discord_interval_edit_hwnd: null_mut(),
@@ -212,7 +215,7 @@ impl SettingsWindow {
 
         let dpi = window_dpi(tray_hwnd);
         let width = scale_dpi(660, dpi);
-        let height = scale_dpi(772, dpi);
+        let height = scale_dpi(802, dpi);
         let title = to_wide("AwakeDog — スリープ防止 & Discord 通知 / Bot 遠隔操作");
 
         let state_ptr: *mut SettingsWindowState = &mut *state;
@@ -295,8 +298,12 @@ impl SettingsWindow {
             set_window_text(self.state.bot_token_edit_hwnd, &s.discord_bot_token);
             set_window_text(self.state.channel_id_edit_hwnd, &s.discord_channel_id);
             set_window_text(
+                self.state.allowed_guilds_edit_hwnd,
+                &format_snowflake_list(&s.discord_allowed_guild_ids),
+            );
+            set_window_text(
                 self.state.allowed_users_edit_hwnd,
-                &format_allowed_user_ids(&s.discord_allowed_user_ids),
+                &format_snowflake_list(&s.discord_allowed_user_ids),
             );
             set_checked(self.state.allow_shutdown_chk_hwnd, s.allow_remote_shutdown);
 
@@ -582,18 +589,31 @@ unsafe fn handle_command(hwnd: HWND, state: &mut SettingsWindowState, id: i32) {
                     }
                 }
                 DiscordMode::Bot => {
-                    if (!settings.discord_bot_token.is_empty()
-                        || !settings.discord_channel_id.is_empty())
-                        && (!is_valid_bot_token(&settings.discord_bot_token)
-                            || !is_valid_snowflake(&settings.discord_channel_id))
+                    if !settings.discord_bot_token.is_empty()
+                        || !settings.discord_channel_id.is_empty()
                     {
-                        show_message(
-                            hwnd,
-                            "AwakeDog",
-                            "Bot モードでは有効な Bot Token と チャンネル ID（数字 15〜22 桁）の両方を入力してください。",
-                            MB_OK | MB_ICONWARNING,
-                        );
-                        return;
+                        if !is_valid_bot_token(&settings.discord_bot_token)
+                            || !is_valid_snowflake(&settings.discord_channel_id)
+                        {
+                            show_message(
+                                hwnd,
+                                "AwakeDog",
+                                "Bot モードでは有効な Bot Token と チャンネル ID（数字 15〜22 桁）の両方を入力してください。",
+                                MB_OK | MB_ICONWARNING,
+                            );
+                            return;
+                        }
+                        if settings.discord_allowed_guild_ids.is_empty()
+                            || settings.discord_allowed_user_ids.is_empty()
+                        {
+                            show_message(
+                                hwnd,
+                                "AwakeDog",
+                                "安全のため、Bot モードでは「許可サーバー ID」と「許可ユーザー ID」の両方を設定してください。\n指定されたサーバー・ユーザー以外からの操作はすべて無視されます。",
+                                MB_OK | MB_ICONWARNING,
+                            );
+                            return;
+                        }
                     }
                 }
             }
@@ -619,6 +639,7 @@ unsafe fn update_mode_control_enablement(state: &SettingsWindowState) {
     EnableWindow(state.bot_token_edit_hwnd, bot_en);
     EnableWindow(state.reveal_token_btn, bot_en);
     EnableWindow(state.channel_id_edit_hwnd, bot_en);
+    EnableWindow(state.allowed_guilds_edit_hwnd, bot_en);
     EnableWindow(state.allowed_users_edit_hwnd, bot_en);
     EnableWindow(state.allow_shutdown_chk_hwnd, bot_en);
 }
@@ -657,7 +678,10 @@ unsafe fn collect_settings(state: &SettingsWindowState) -> AppSettings {
         discord_channel_id: get_window_text(state.channel_id_edit_hwnd)
             .trim()
             .to_string(),
-        discord_allowed_user_ids: parse_allowed_user_ids(&get_window_text(
+        discord_allowed_guild_ids: parse_snowflake_list(&get_window_text(
+            state.allowed_guilds_edit_hwnd,
+        )),
+        discord_allowed_user_ids: parse_snowflake_list(&get_window_text(
             state.allowed_users_edit_hwnd,
         )),
         allow_remote_shutdown: is_checked(state.allow_shutdown_chk_hwnd),
@@ -978,7 +1002,7 @@ unsafe fn build_settings_controls(hwnd: HWND, st: &mut SettingsWindowState) {
         14,
         384,
         616,
-        298,
+        328,
         0,
         st.font_bold,
     );
@@ -1089,19 +1113,55 @@ unsafe fn build_settings_controls(hwnd: HWND, st: &mut SettingsWindowState) {
         WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL as u32,
         126,
         494,
-        186,
+        214,
         24,
         ID_CHANNEL_ID_EDIT,
         st.font_normal,
     );
-    set_cue_banner(st.channel_id_edit_hwnd, "例: 123456789012345678");
+    set_cue_banner(st.channel_id_edit_hwnd, "通知先チャンネル ID (数字)");
+
+    mk(
+        &c_static,
+        "※ 許可サーバー・ユーザー以外は全て無視",
+        0,
+        348,
+        497,
+        266,
+        20,
+        0,
+        st.font_normal,
+    );
+
+    mk(
+        &c_static,
+        "許可サーバーID:",
+        0,
+        28,
+        527,
+        96,
+        20,
+        0,
+        st.font_normal,
+    );
+    st.allowed_guilds_edit_hwnd = mk(
+        &c_edit,
+        "",
+        WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL as u32,
+        126,
+        524,
+        186,
+        24,
+        ID_ALLOWED_GUILDS_EDIT,
+        st.font_normal,
+    );
+    set_cue_banner(st.allowed_guilds_edit_hwnd, "必須 / カンマ区切りで複数可");
 
     mk(
         &c_static,
         "許可ユーザーID:",
         0,
         320,
-        497,
+        527,
         100,
         20,
         0,
@@ -1112,20 +1172,20 @@ unsafe fn build_settings_controls(hwnd: HWND, st: &mut SettingsWindowState) {
         "",
         WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL as u32,
         422,
-        494,
+        524,
         192,
         24,
         ID_ALLOWED_USERS_EDIT,
         st.font_normal,
     );
-    set_cue_banner(st.allowed_users_edit_hwnd, "空欄=全員可 / カンマ区切り");
+    set_cue_banner(st.allowed_users_edit_hwnd, "必須 / カンマ区切りで複数可");
 
     st.allow_shutdown_chk_hwnd = mk(
         &c_button,
         "Discord からの PC シャットダウンを許可する（確認ボタン＋30秒猶予付き）",
         WS_TABSTOP | BS_AUTOCHECKBOX as u32,
         28,
-        526,
+        556,
         586,
         22,
         ID_ALLOW_SHUTDOWN_CHK,
@@ -1137,7 +1197,7 @@ unsafe fn build_settings_controls(hwnd: HWND, st: &mut SettingsWindowState) {
         "定期通知間隔:",
         0,
         28,
-        557,
+        587,
         96,
         20,
         0,
@@ -1148,20 +1208,20 @@ unsafe fn build_settings_controls(hwnd: HWND, st: &mut SettingsWindowState) {
         "30",
         WS_BORDER | WS_TABSTOP | ES_NUMBER as u32,
         126,
-        554,
+        584,
         64,
         22,
         ID_DISCORD_INTERVAL_EDIT,
         st.font_normal,
     );
-    mk(&c_static, "分ごと", 0, 196, 557, 56, 20, 0, st.font_normal);
+    mk(&c_static, "分ごと", 0, 196, 587, 56, 20, 0, st.font_normal);
 
     st.notify_state_chk_hwnd = mk(
         &c_button,
         "スリープ防止の開始・終了時にも通知する",
         WS_TABSTOP | BS_AUTOCHECKBOX as u32,
         264,
-        554,
+        584,
         348,
         22,
         ID_NOTIFY_STATE_CHK,
@@ -1173,7 +1233,7 @@ unsafe fn build_settings_controls(hwnd: HWND, st: &mut SettingsWindowState) {
         "表示する PC 名:",
         0,
         28,
-        587,
+        617,
         96,
         20,
         0,
@@ -1184,7 +1244,7 @@ unsafe fn build_settings_controls(hwnd: HWND, st: &mut SettingsWindowState) {
         "",
         WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL as u32,
         126,
-        584,
+        614,
         488,
         24,
         ID_DEVICE_EDIT,
@@ -1197,13 +1257,13 @@ unsafe fn build_settings_controls(hwnd: HWND, st: &mut SettingsWindowState) {
         "テスト通知を送信",
         WS_TABSTOP | BS_PUSHBUTTON as u32,
         28,
-        618,
+        648,
         142,
         28,
         ID_TEST_BTN,
         st.font_normal,
     );
-    st.test_result_hwnd = mk(&c_static, "", 0, 180, 622, 434, 48, 0, st.font_normal);
+    st.test_result_hwnd = mk(&c_static, "", 0, 180, 652, 434, 48, 0, st.font_normal);
 
     // --- Footer ---
     mk(
@@ -1211,7 +1271,7 @@ unsafe fn build_settings_controls(hwnd: HWND, st: &mut SettingsWindowState) {
         "設定フォルダ",
         WS_TABSTOP | BS_PUSHBUTTON as u32,
         14,
-        694,
+        722,
         104,
         30,
         ID_FOLDER_BTN,
@@ -1222,21 +1282,21 @@ unsafe fn build_settings_controls(hwnd: HWND, st: &mut SettingsWindowState) {
         "今すぐチェック",
         WS_TABSTOP | BS_PUSHBUTTON as u32,
         124,
-        694,
+        722,
         110,
         30,
         ID_CHECK_NOW_BTN,
         st.font_normal,
     );
 
-    st.save_feedback_hwnd = mk(&c_static, "", 0, 242, 700, 152, 22, 0, st.font_normal);
+    st.save_feedback_hwnd = mk(&c_static, "", 0, 242, 728, 152, 22, 0, st.font_normal);
 
     mk(
         &c_button,
         "保存して適用",
         WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
         400,
-        694,
+        722,
         118,
         30,
         ID_SAVE_BTN,
@@ -1247,7 +1307,7 @@ unsafe fn build_settings_controls(hwnd: HWND, st: &mut SettingsWindowState) {
         "トレイにしまう",
         WS_TABSTOP | BS_PUSHBUTTON as u32,
         524,
-        694,
+        722,
         106,
         30,
         ID_HIDE_BTN,

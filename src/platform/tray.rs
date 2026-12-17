@@ -31,7 +31,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use crate::core::bot_protocol::{
     build_ephemeral_text_response, build_shutdown_prompt_response,
     build_shutdown_scheduled_response, build_status_interaction_response,
-    build_update_message_text_response, is_user_authorized, BotAction, DiscordInteraction,
+    build_update_message_text_response, is_interaction_authorized, BotAction, DiscordInteraction,
 };
 use crate::core::coordinator::{AwakeCoordinator, AwakeState, MonitorSnapshot, SystemClock};
 use crate::core::discord::{is_valid_bot_token, DiscordTarget, NotificationResult};
@@ -306,13 +306,14 @@ fn sync_bot_runner(state: &mut TrayState) {
     }
 
     let desired_token = state.current_settings.discord_bot_token.as_str();
-    let already_running_same_token = state
+    let desired_guilds = state.current_settings.discord_allowed_guild_ids.as_slice();
+    let already_running_same_config = state
         .bot_runner
         .as_ref()
-        .map(|r| r.token() == desired_token)
+        .map(|r| r.token() == desired_token && r.allowed_guild_ids() == desired_guilds)
         .unwrap_or(false);
 
-    if already_running_same_token {
+    if already_running_same_config {
         return;
     }
 
@@ -327,6 +328,7 @@ fn sync_bot_runner(state: &mut TrayState) {
 
     state.bot_runner = Some(DiscordBotRunner::start(
         desired_token,
+        desired_guilds.to_vec(),
         state.hwnd,
         WM_APP_BOT_SIGNAL,
         state.bot_signal_tx.clone(),
@@ -574,12 +576,13 @@ unsafe extern "system" fn tray_wnd_proc(
 }
 
 fn handle_bot_interaction(state: &mut TrayState, interaction: DiscordInteraction) {
-    if !is_user_authorized(
+    if !is_interaction_authorized(
+        interaction.guild_id.as_deref(),
         &interaction.user_id,
+        &state.current_settings.discord_allowed_guild_ids,
         &state.current_settings.discord_allowed_user_ids,
     ) {
-        let body = build_ephemeral_text_response("⛔ この操作を実行する権限がありません。");
-        spawn_interaction_reply(interaction, body);
+        // Silently ignore operations from non-allowed servers, DMs, or non-allowed users.
         return;
     }
 
