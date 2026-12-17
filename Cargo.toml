@@ -1,6 +1,6 @@
 [package]
 name = "awakedog"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 authors = ["sui"]
 description = "Ultra-lightweight native Windows resident utility that prevents sleep while specified apps are running and reports status via Discord Webhook."

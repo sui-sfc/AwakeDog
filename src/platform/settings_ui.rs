@@ -3,26 +3,33 @@ use std::sync::mpsc::Sender;
 use std::sync::Once;
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::{DeleteObject, HFONT, COLOR_BTNFACE};
+use windows_sys::Win32::Graphics::Gdi::{DeleteObject, InvalidateRect, HFONT, COLOR_BTNFACE};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{EM_SETCUEBANNER, EM_SETPASSWORDCHAR};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, IsIconic, LoadCursorW,
     PostMessageW, RegisterClassW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW, ShowWindow,
-    BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_GROUPBOX, BS_PUSHBUTTON,
-    CS_HREDRAW, CS_VREDRAW, ES_AUTOHSCROLL, ES_NUMBER, ES_PASSWORD,
-    GWLP_USERDATA, HICON, IDC_ARROW, LBS_EXTENDEDSEL, LBS_NOINTEGRALHEIGHT, LB_ADDSTRING,
-    LB_DELETESTRING, LB_GETCOUNT, LB_GETSELCOUNT, LB_GETSELITEMS, LB_GETTEXT, LB_GETTEXTLEN,
-    LB_RESETCONTENT, MB_ICONWARNING, MB_OK, SW_HIDE, SW_RESTORE, SW_SHOW, WM_CLOSE, WM_COMMAND,
-    WM_DESTROY, WM_SETFONT, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_MINIMIZEBOX,
+    BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_AUTORADIOBUTTON, BS_DEFPUSHBUTTON, BS_GROUPBOX,
+    BS_PUSHBUTTON, CS_HREDRAW, CS_VREDRAW, ES_AUTOHSCROLL, ES_NUMBER, ES_PASSWORD, GWLP_USERDATA,
+    HICON, IDC_ARROW, LBS_EXTENDEDSEL, LBS_NOINTEGRALHEIGHT, LB_ADDSTRING, LB_DELETESTRING,
+    LB_GETCOUNT, LB_GETSELCOUNT, LB_GETSELITEMS, LB_GETTEXT, LB_GETTEXTLEN, LB_RESETCONTENT,
+    MB_ICONWARNING, MB_OK, SW_HIDE, SW_RESTORE, SW_SHOW, WM_CLOSE, WM_COMMAND, WM_DESTROY,
+    WM_SETFONT, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_GROUP, WS_MINIMIZEBOX,
     WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 use crate::core::coordinator::{AwakeState, MonitorSnapshot};
-use crate::core::discord::is_valid_webhook_url;
+use crate::core::discord::{
+    is_valid_bot_token, is_valid_snowflake, is_valid_webhook_url, normalize_bot_token,
+    DiscordTarget,
+};
 use crate::core::matcher;
-use crate::core::settings::AppSettings;
+use crate::core::settings::{
+    format_snowflake_list, parse_snowflake_list, AppSettings, DiscordMode,
+};
 use crate::core::time_fmt::{format_duration_ja, format_local_hms};
+use crate::platform::discord_bot::BotConnectionState;
 use crate::platform::picker::show_process_picker;
 use crate::platform::win_util::{
     create_ui_font, get_window_text, scale_dpi, set_window_text, show_message, to_wide, window_dpi,
@@ -43,16 +50,26 @@ const ID_DISPLAY_CHK: i32 = 308;
 const ID_STARTUP_CHK: i32 = 309;
 const ID_MINIMIZED_CHK: i32 = 310;
 const ID_POLL_EDIT: i32 = 311;
-const ID_WEBHOOK_EDIT: i32 = 312;
-const ID_WEBHOOK_REVEAL_BTN: i32 = 313;
-const ID_DISCORD_INTERVAL_EDIT: i32 = 314;
-const ID_NOTIFY_STATE_CHK: i32 = 315;
-const ID_DEVICE_EDIT: i32 = 316;
-const ID_TEST_BTN: i32 = 317;
-const ID_FOLDER_BTN: i32 = 318;
-const ID_CHECK_NOW_BTN: i32 = 319;
-const ID_SAVE_BTN: i32 = 320;
-const ID_HIDE_BTN: i32 = 321;
+
+const ID_MODE_WEBHOOK: i32 = 312;
+const ID_MODE_BOT: i32 = 313;
+const ID_WEBHOOK_EDIT: i32 = 314;
+const ID_WEBHOOK_REVEAL_BTN: i32 = 315;
+const ID_BOT_TOKEN_EDIT: i32 = 316;
+const ID_BOT_TOKEN_REVEAL_BTN: i32 = 317;
+const ID_CHANNEL_ID_EDIT: i32 = 318;
+const ID_ALLOWED_GUILDS_EDIT: i32 = 319;
+const ID_ALLOWED_USERS_EDIT: i32 = 320;
+const ID_ALLOW_SHUTDOWN_CHK: i32 = 321;
+const ID_DISCORD_INTERVAL_EDIT: i32 = 322;
+const ID_NOTIFY_STATE_CHK: i32 = 323;
+const ID_DEVICE_EDIT: i32 = 324;
+const ID_TEST_BTN: i32 = 325;
+
+const ID_FOLDER_BTN: i32 = 326;
+const ID_CHECK_NOW_BTN: i32 = 327;
+const ID_SAVE_BTN: i32 = 328;
+const ID_HIDE_BTN: i32 = 329;
 
 static REGISTER_SETTINGS_CLASS: Once = Once::new();
 
@@ -62,7 +79,7 @@ pub enum UiAction {
     ToggleSleep(bool),
     ToggleDiscord(bool),
     SendTest {
-        webhook_url: String,
+        target: DiscordTarget,
         device_name: String,
     },
     CheckNow,
@@ -78,18 +95,22 @@ struct SettingsWindowState {
     current_sleep_enabled: bool,
     current_discord_enabled: bool,
     webhook_masked: bool,
+    bot_token_masked: bool,
+    bot_state: BotConnectionState,
+    last_snapshot: MonitorSnapshot,
 
     font_normal: HFONT,
     font_bold: HFONT,
     font_title: HFONT,
 
-    // Controls
+    // Status controls
     status_title_hwnd: HWND,
     status_detail_hwnd: HWND,
     webhook_status_hwnd: HWND,
     sleep_toggle_btn: HWND,
     discord_toggle_btn: HWND,
 
+    // Target apps & sleep settings
     proc_list_hwnd: HWND,
     proc_input_hwnd: HWND,
     display_chk_hwnd: HWND,
@@ -97,12 +118,20 @@ struct SettingsWindowState {
     minimized_chk_hwnd: HWND,
     poll_edit_hwnd: HWND,
 
+    // Discord settings
+    mode_webhook_radio: HWND,
+    mode_bot_radio: HWND,
     webhook_edit_hwnd: HWND,
-    reveal_btn_hwnd: HWND,
+    reveal_webhook_btn: HWND,
+    bot_token_edit_hwnd: HWND,
+    reveal_token_btn: HWND,
+    channel_id_edit_hwnd: HWND,
+    allowed_guilds_edit_hwnd: HWND,
+    allowed_users_edit_hwnd: HWND,
+    allow_shutdown_chk_hwnd: HWND,
     discord_interval_edit_hwnd: HWND,
     notify_state_chk_hwnd: HWND,
     device_edit_hwnd: HWND,
-    test_btn_hwnd: HWND,
     test_result_hwnd: HWND,
 
     save_feedback_hwnd: HWND,
@@ -121,6 +150,7 @@ impl SettingsWindow {
         app_icon: HICON,
         initial_settings: &AppSettings,
         initial_snapshot: &MonitorSnapshot,
+        initial_bot_state: BotConnectionState,
     ) -> Option<Self> {
         let hinstance = unsafe { GetModuleHandleW(null()) };
         let class_name = to_wide(SETTINGS_CLASS);
@@ -149,6 +179,9 @@ impl SettingsWindow {
             current_sleep_enabled: initial_settings.sleep_prevention_enabled,
             current_discord_enabled: initial_settings.discord_webhook_enabled,
             webhook_masked: true,
+            bot_token_masked: true,
+            bot_state: initial_bot_state,
+            last_snapshot: initial_snapshot.clone(),
             font_normal: null_mut(),
             font_bold: null_mut(),
             font_title: null_mut(),
@@ -163,20 +196,27 @@ impl SettingsWindow {
             startup_chk_hwnd: null_mut(),
             minimized_chk_hwnd: null_mut(),
             poll_edit_hwnd: null_mut(),
+            mode_webhook_radio: null_mut(),
+            mode_bot_radio: null_mut(),
             webhook_edit_hwnd: null_mut(),
-            reveal_btn_hwnd: null_mut(),
+            reveal_webhook_btn: null_mut(),
+            bot_token_edit_hwnd: null_mut(),
+            reveal_token_btn: null_mut(),
+            channel_id_edit_hwnd: null_mut(),
+            allowed_guilds_edit_hwnd: null_mut(),
+            allowed_users_edit_hwnd: null_mut(),
+            allow_shutdown_chk_hwnd: null_mut(),
             discord_interval_edit_hwnd: null_mut(),
             notify_state_chk_hwnd: null_mut(),
             device_edit_hwnd: null_mut(),
-            test_btn_hwnd: null_mut(),
             test_result_hwnd: null_mut(),
             save_feedback_hwnd: null_mut(),
         });
 
         let dpi = window_dpi(tray_hwnd);
         let width = scale_dpi(660, dpi);
-        let height = scale_dpi(680, dpi);
-        let title = to_wide("AwakeDog — スリープ防止 & Discord 通知");
+        let height = scale_dpi(802, dpi);
+        let title = to_wide("AwakeDog — スリープ防止 & Discord 通知 / Bot 遠隔操作");
 
         let state_ptr: *mut SettingsWindowState = &mut *state;
 
@@ -186,8 +226,8 @@ impl SettingsWindow {
                 class_name.as_ptr(),
                 title.as_ptr(),
                 WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
-                160,
-                100,
+                140,
+                60,
                 width,
                 height,
                 null_mut(),
@@ -248,19 +288,46 @@ impl SettingsWindow {
                 &s.poll_interval_seconds.to_string(),
             );
 
+            set_checked(
+                self.state.mode_webhook_radio,
+                s.discord_mode == DiscordMode::Webhook,
+            );
+            set_checked(self.state.mode_bot_radio, s.discord_mode == DiscordMode::Bot);
+
             set_window_text(self.state.webhook_edit_hwnd, &s.discord_webhook_url);
+            set_window_text(self.state.bot_token_edit_hwnd, &s.discord_bot_token);
+            set_window_text(self.state.channel_id_edit_hwnd, &s.discord_channel_id);
+            set_window_text(
+                self.state.allowed_guilds_edit_hwnd,
+                &format_snowflake_list(&s.discord_allowed_guild_ids),
+            );
+            set_window_text(
+                self.state.allowed_users_edit_hwnd,
+                &format_snowflake_list(&s.discord_allowed_user_ids),
+            );
+            set_checked(self.state.allow_shutdown_chk_hwnd, s.allow_remote_shutdown);
+
             set_window_text(
                 self.state.discord_interval_edit_hwnd,
                 &s.discord_interval_minutes.to_string(),
             );
             set_checked(self.state.notify_state_chk_hwnd, s.notify_on_state_change);
             set_window_text(self.state.device_edit_hwnd, &s.device_name);
+
+            update_mode_control_enablement(&self.state);
         }
 
         update_toggle_labels(&self.state);
     }
 
+    pub fn update_bot_state(&mut self, bot_state: BotConnectionState) {
+        self.state.bot_state = bot_state;
+        let snap = self.state.last_snapshot.clone();
+        self.update_snapshot(&snap);
+    }
+
     pub fn update_snapshot(&mut self, snapshot: &MonitorSnapshot) {
+        self.state.last_snapshot = snapshot.clone();
         self.state.current_sleep_enabled = snapshot.sleep_prevention_enabled;
         self.state.current_discord_enabled = snapshot.discord_webhook_enabled;
         update_toggle_labels(&self.state);
@@ -295,12 +362,27 @@ impl SettingsWindow {
             ),
         };
 
+        let mode_prefix = match snapshot.discord_mode {
+            DiscordMode::Webhook => "Discord (Webhook)".to_string(),
+            DiscordMode::Bot => match &self.state.bot_state {
+                BotConnectionState::Connected(name) => format!("Discord Bot (@{name} 接続済)"),
+                BotConnectionState::Connecting => "Discord Bot (接続中...)".to_string(),
+                BotConnectionState::Error(err) => format!("Discord Bot (接続エラー: {err})"),
+                BotConnectionState::Inactive => "Discord Bot (待機)".to_string(),
+            },
+        };
+
         let webhook_line = if let Some(err) = &snapshot.last_notification_error {
-            format!("Discord 通知エラー: {err}")
+            format!("{mode_prefix} エラー: {err}")
         } else if !snapshot.discord_webhook_enabled {
-            "Discord 通知: オフ（途中停止中）".to_string()
+            format!("{mode_prefix}  |  定期通知: オフ（途中停止中）")
         } else if !snapshot.is_webhook_configured {
-            "Discord 通知: Webhook URL が未設定です".to_string()
+            match snapshot.discord_mode {
+                DiscordMode::Webhook => "Discord (Webhook): Webhook URL が未設定です".to_string(),
+                DiscordMode::Bot => {
+                    "Discord Bot: Bot Token またはチャンネル ID が未設定です".to_string()
+                }
+            }
         } else {
             let last = snapshot
                 .last_notification_sent_at_secs
@@ -310,7 +392,7 @@ impl SettingsWindow {
                 .next_notification_at_secs
                 .map(format_local_hms)
                 .unwrap_or_else(|| "対象アプリ起動時に予定".to_string());
-            format!("Discord 通知: オン  |  最終送信: {last}  |  次回定期通知: {next}")
+            format!("{mode_prefix}  |  最終送信: {last}  |  次回定期: {next}")
         };
 
         set_window_text(self.state.status_title_hwnd, &title);
@@ -436,24 +518,50 @@ unsafe fn handle_command(hwnd: HWND, state: &mut SettingsWindowState, id: i32) {
                 }
             }
         }
+        ID_MODE_WEBHOOK | ID_MODE_BOT => {
+            update_mode_control_enablement(state);
+        }
         ID_WEBHOOK_REVEAL_BTN => {
             state.webhook_masked = !state.webhook_masked;
             let ch = if state.webhook_masked { '*' as usize } else { 0 };
             SendMessageW(state.webhook_edit_hwnd, EM_SETPASSWORDCHAR, ch, 0);
-            windows_sys::Win32::Graphics::Gdi::InvalidateRect(state.webhook_edit_hwnd, null(), 1);
+            InvalidateRect(state.webhook_edit_hwnd, null(), 1);
             set_window_text(
-                state.reveal_btn_hwnd,
+                state.reveal_webhook_btn,
                 if state.webhook_masked { "表示" } else { "隠す" },
             );
         }
+        ID_BOT_TOKEN_REVEAL_BTN => {
+            state.bot_token_masked = !state.bot_token_masked;
+            let ch = if state.bot_token_masked { '*' as usize } else { 0 };
+            SendMessageW(state.bot_token_edit_hwnd, EM_SETPASSWORDCHAR, ch, 0);
+            InvalidateRect(state.bot_token_edit_hwnd, null(), 1);
+            set_window_text(
+                state.reveal_token_btn,
+                if state.bot_token_masked { "表示" } else { "隠す" },
+            );
+        }
         ID_TEST_BTN => {
-            let url = get_window_text(state.webhook_edit_hwnd).trim().to_string();
+            let target = if is_checked(state.mode_bot_radio) {
+                DiscordTarget::Bot {
+                    token: normalize_bot_token(&get_window_text(state.bot_token_edit_hwnd)),
+                    channel_id: get_window_text(state.channel_id_edit_hwnd)
+                        .trim()
+                        .to_string(),
+                    sleep_prevention_enabled: state.current_sleep_enabled,
+                    allow_remote_shutdown: is_checked(state.allow_shutdown_chk_hwnd),
+                }
+            } else {
+                DiscordTarget::Webhook {
+                    url: get_window_text(state.webhook_edit_hwnd).trim().to_string(),
+                }
+            };
             let device = get_window_text(state.device_edit_hwnd).trim().to_string();
             set_window_text(state.test_result_hwnd, "送信中...");
             send_action(
                 state,
                 UiAction::SendTest {
-                    webhook_url: url,
+                    target,
                     device_name: device,
                 },
             );
@@ -466,17 +574,50 @@ unsafe fn handle_command(hwnd: HWND, state: &mut SettingsWindowState, id: i32) {
         }
         ID_SAVE_BTN => {
             let settings = collect_settings(state);
-            if !settings.discord_webhook_url.is_empty()
-                && !is_valid_webhook_url(&settings.discord_webhook_url)
-            {
-                show_message(
-                    hwnd,
-                    "AwakeDog",
-                    "入力された Discord Webhook URL の形式が正しくありません。\nhttps://discord.com/api/webhooks/... の形式で入力してください。",
-                    MB_OK | MB_ICONWARNING,
-                );
-                return;
+            match settings.discord_mode {
+                DiscordMode::Webhook => {
+                    if !settings.discord_webhook_url.is_empty()
+                        && !is_valid_webhook_url(&settings.discord_webhook_url)
+                    {
+                        show_message(
+                            hwnd,
+                            "AwakeDog",
+                            "入力された Discord Webhook URL の形式が正しくありません。\nhttps://discord.com/api/webhooks/... の形式で入力してください。",
+                            MB_OK | MB_ICONWARNING,
+                        );
+                        return;
+                    }
+                }
+                DiscordMode::Bot => {
+                    if !settings.discord_bot_token.is_empty()
+                        || !settings.discord_channel_id.is_empty()
+                    {
+                        if !is_valid_bot_token(&settings.discord_bot_token)
+                            || !is_valid_snowflake(&settings.discord_channel_id)
+                        {
+                            show_message(
+                                hwnd,
+                                "AwakeDog",
+                                "Bot モードでは有効な Bot Token と チャンネル ID（数字 15〜22 桁）の両方を入力してください。",
+                                MB_OK | MB_ICONWARNING,
+                            );
+                            return;
+                        }
+                        if settings.discord_allowed_guild_ids.is_empty()
+                            || settings.discord_allowed_user_ids.is_empty()
+                        {
+                            show_message(
+                                hwnd,
+                                "AwakeDog",
+                                "安全のため、Bot モードでは「許可サーバー ID」と「許可ユーザー ID」の両方を設定してください。\n指定されたサーバー・ユーザー以外からの操作はすべて無視されます。",
+                                MB_OK | MB_ICONWARNING,
+                            );
+                            return;
+                        }
+                    }
+                }
             }
+
             set_window_text(state.save_feedback_hwnd, "保存中...");
             send_action(state, UiAction::SaveSettings(settings));
         }
@@ -485,6 +626,22 @@ unsafe fn handle_command(hwnd: HWND, state: &mut SettingsWindowState, id: i32) {
         }
         _ => {}
     }
+}
+
+unsafe fn update_mode_control_enablement(state: &SettingsWindowState) {
+    let is_bot = is_checked(state.mode_bot_radio);
+    let webhook_en = if is_bot { 0 } else { 1 };
+    let bot_en = if is_bot { 1 } else { 0 };
+
+    EnableWindow(state.webhook_edit_hwnd, webhook_en);
+    EnableWindow(state.reveal_webhook_btn, webhook_en);
+
+    EnableWindow(state.bot_token_edit_hwnd, bot_en);
+    EnableWindow(state.reveal_token_btn, bot_en);
+    EnableWindow(state.channel_id_edit_hwnd, bot_en);
+    EnableWindow(state.allowed_guilds_edit_hwnd, bot_en);
+    EnableWindow(state.allowed_users_edit_hwnd, bot_en);
+    EnableWindow(state.allow_shutdown_chk_hwnd, bot_en);
 }
 
 unsafe fn send_action(state: &SettingsWindowState, action: UiAction) {
@@ -503,13 +660,31 @@ unsafe fn collect_settings(state: &SettingsWindowState) -> AppSettings {
         .parse::<u32>()
         .unwrap_or(crate::core::settings::DEFAULT_DISCORD_INTERVAL_MINUTES);
 
+    let mode = if is_checked(state.mode_bot_radio) {
+        DiscordMode::Bot
+    } else {
+        DiscordMode::Webhook
+    };
+
     AppSettings {
         target_processes: collect_listbox_items(state.proc_list_hwnd),
         sleep_prevention_enabled: state.current_sleep_enabled,
         prevent_display_sleep: is_checked(state.display_chk_hwnd),
         poll_interval_seconds: poll_secs,
+        discord_mode: mode,
         discord_webhook_enabled: state.current_discord_enabled,
         discord_webhook_url: get_window_text(state.webhook_edit_hwnd).trim().to_string(),
+        discord_bot_token: normalize_bot_token(&get_window_text(state.bot_token_edit_hwnd)),
+        discord_channel_id: get_window_text(state.channel_id_edit_hwnd)
+            .trim()
+            .to_string(),
+        discord_allowed_guild_ids: parse_snowflake_list(&get_window_text(
+            state.allowed_guilds_edit_hwnd,
+        )),
+        discord_allowed_user_ids: parse_snowflake_list(&get_window_text(
+            state.allowed_users_edit_hwnd,
+        )),
+        allow_remote_shutdown: is_checked(state.allow_shutdown_chk_hwnd),
         discord_interval_minutes: discord_mins,
         notify_on_state_change: is_checked(state.notify_state_chk_hwnd),
         device_name: get_window_text(state.device_edit_hwnd).trim().to_string(),
@@ -644,21 +819,21 @@ unsafe fn build_settings_controls(hwnd: HWND, st: &mut SettingsWindowState) {
         14,
         10,
         616,
-        128,
+        126,
         0,
         st.font_bold,
     );
 
-    st.status_title_hwnd = mk(&c_static, "", 0, 28, 32, 588, 24, 0, st.font_title);
-    st.status_detail_hwnd = mk(&c_static, "", 0, 28, 58, 588, 20, 0, st.font_normal);
-    st.webhook_status_hwnd = mk(&c_static, "", 0, 28, 78, 588, 20, 0, st.font_normal);
+    st.status_title_hwnd = mk(&c_static, "", 0, 28, 30, 588, 24, 0, st.font_title);
+    st.status_detail_hwnd = mk(&c_static, "", 0, 28, 56, 588, 20, 0, st.font_normal);
+    st.webhook_status_hwnd = mk(&c_static, "", 0, 28, 76, 588, 20, 0, st.font_normal);
 
     st.sleep_toggle_btn = mk(
         &c_button,
         "",
         WS_TABSTOP | BS_PUSHBUTTON as u32,
         28,
-        102,
+        100,
         278,
         28,
         ID_SLEEP_TOGGLE_BTN,
@@ -669,7 +844,7 @@ unsafe fn build_settings_controls(hwnd: HWND, st: &mut SettingsWindowState) {
         "",
         WS_TABSTOP | BS_PUSHBUTTON as u32,
         318,
-        102,
+        100,
         278,
         28,
         ID_DISCORD_TOGGLE_BTN,
@@ -682,9 +857,9 @@ unsafe fn build_settings_controls(hwnd: HWND, st: &mut SettingsWindowState) {
         "監視対象アプリ・スリープ設定",
         BS_GROUPBOX as u32,
         14,
-        148,
+        144,
         616,
-        244,
+        232,
         0,
         st.font_bold,
     );
@@ -694,7 +869,7 @@ unsafe fn build_settings_controls(hwnd: HWND, st: &mut SettingsWindowState) {
         "以下のアプリが起動している間だけ PC のスリープを防止します:",
         0,
         28,
-        170,
+        164,
         580,
         18,
         0,
@@ -712,9 +887,9 @@ unsafe fn build_settings_controls(hwnd: HWND, st: &mut SettingsWindowState) {
             | WS_TABSTOP
             | (LBS_EXTENDEDSEL | LBS_NOINTEGRALHEIGHT) as u32,
         s(28),
-        s(192),
+        s(184),
         s(586),
-        s(76),
+        s(70),
         hwnd,
         ID_PROC_LIST as _,
         hinst,
@@ -727,7 +902,7 @@ unsafe fn build_settings_controls(hwnd: HWND, st: &mut SettingsWindowState) {
         "",
         WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL as u32,
         28,
-        274,
+        261,
         260,
         24,
         ID_PROC_INPUT,
@@ -740,7 +915,7 @@ unsafe fn build_settings_controls(hwnd: HWND, st: &mut SettingsWindowState) {
         "追加",
         WS_TABSTOP | BS_PUSHBUTTON as u32,
         294,
-        273,
+        260,
         68,
         26,
         ID_PROC_ADD_BTN,
@@ -751,7 +926,7 @@ unsafe fn build_settings_controls(hwnd: HWND, st: &mut SettingsWindowState) {
         "実行中から選択...",
         WS_TABSTOP | BS_PUSHBUTTON as u32,
         368,
-        273,
+        260,
         164,
         26,
         ID_PROC_PICK_BTN,
@@ -762,7 +937,7 @@ unsafe fn build_settings_controls(hwnd: HWND, st: &mut SettingsWindowState) {
         "削除",
         WS_TABSTOP | BS_PUSHBUTTON as u32,
         538,
-        273,
+        260,
         76,
         26,
         ID_PROC_DEL_BTN,
@@ -774,33 +949,33 @@ unsafe fn build_settings_controls(hwnd: HWND, st: &mut SettingsWindowState) {
         "ディスプレイの消灯も防止する（画面オン維持）",
         WS_TABSTOP | BS_AUTOCHECKBOX as u32,
         28,
-        306,
+        293,
         360,
         22,
         ID_DISPLAY_CHK,
         st.font_normal,
     );
 
-    mk(&c_static, "監視間隔:", 0, 424, 309, 64, 20, 0, st.font_normal);
+    mk(&c_static, "監視間隔:", 0, 424, 296, 64, 20, 0, st.font_normal);
     st.poll_edit_hwnd = mk(
         &c_edit,
         "5",
         WS_BORDER | WS_TABSTOP | ES_NUMBER as u32,
         490,
-        306,
+        293,
         56,
         22,
         ID_POLL_EDIT,
         st.font_normal,
     );
-    mk(&c_static, "秒ごと", 0, 552, 309, 54, 20, 0, st.font_normal);
+    mk(&c_static, "秒ごと", 0, 552, 296, 54, 20, 0, st.font_normal);
 
     st.startup_chk_hwnd = mk(
         &c_button,
         "Windows 起動時に AwakeDog を自動起動する（トレイ常駐）",
         WS_TABSTOP | BS_AUTOCHECKBOX as u32,
         28,
-        332,
+        319,
         560,
         22,
         ID_STARTUP_CHK,
@@ -812,23 +987,46 @@ unsafe fn build_settings_controls(hwnd: HWND, st: &mut SettingsWindowState) {
         "手動起動時もウィンドウを開かずタスクトレイに常駐する",
         WS_TABSTOP | BS_AUTOCHECKBOX as u32,
         28,
-        358,
+        345,
         560,
         22,
         ID_MINIMIZED_CHK,
         st.font_normal,
     );
 
-    // --- Group 3: Discord Webhook Settings ---
+    // --- Group 3: Discord Webhook / Bot Settings ---
     mk(
         &c_button,
-        "Discord Webhook 通知設定（対象アプリ起動中のみ定期送信）",
+        "Discord 通知・Bot 遠隔操作設定（対象アプリ起動中のみ定期送信）",
         BS_GROUPBOX as u32,
         14,
-        402,
+        384,
         616,
-        186,
+        328,
         0,
+        st.font_bold,
+    );
+
+    st.mode_webhook_radio = mk(
+        &c_button,
+        "Webhook モード（通知のみ）",
+        WS_GROUP | WS_TABSTOP | BS_AUTORADIOBUTTON as u32,
+        28,
+        406,
+        214,
+        22,
+        ID_MODE_WEBHOOK,
+        st.font_bold,
+    );
+    st.mode_bot_radio = mk(
+        &c_button,
+        "Bot モード（ボタン & /awakedog で Discord から遠隔操作）",
+        WS_TABSTOP | BS_AUTORADIOBUTTON as u32,
+        248,
+        406,
+        366,
+        22,
+        ID_MODE_BOT,
         st.font_bold,
     );
 
@@ -837,7 +1035,7 @@ unsafe fn build_settings_controls(hwnd: HWND, st: &mut SettingsWindowState) {
         "Webhook URL:",
         0,
         28,
-        428,
+        437,
         96,
         20,
         0,
@@ -848,7 +1046,7 @@ unsafe fn build_settings_controls(hwnd: HWND, st: &mut SettingsWindowState) {
         "",
         WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL as u32 | ES_PASSWORD as u32,
         126,
-        425,
+        434,
         412,
         24,
         ID_WEBHOOK_EDIT,
@@ -858,16 +1056,139 @@ unsafe fn build_settings_controls(hwnd: HWND, st: &mut SettingsWindowState) {
         st.webhook_edit_hwnd,
         "https://discord.com/api/webhooks/...",
     );
-
-    st.reveal_btn_hwnd = mk(
+    st.reveal_webhook_btn = mk(
         &c_button,
         "表示",
         WS_TABSTOP | BS_PUSHBUTTON as u32,
         544,
-        424,
+        433,
         70,
         26,
         ID_WEBHOOK_REVEAL_BTN,
+        st.font_normal,
+    );
+
+    mk(&c_static, "Bot Token:", 0, 28, 467, 96, 20, 0, st.font_normal);
+    st.bot_token_edit_hwnd = mk(
+        &c_edit,
+        "",
+        WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL as u32 | ES_PASSWORD as u32,
+        126,
+        464,
+        412,
+        24,
+        ID_BOT_TOKEN_EDIT,
+        st.font_normal,
+    );
+    set_cue_banner(
+        st.bot_token_edit_hwnd,
+        "Discord Developer Portal の Bot Token",
+    );
+    st.reveal_token_btn = mk(
+        &c_button,
+        "表示",
+        WS_TABSTOP | BS_PUSHBUTTON as u32,
+        544,
+        463,
+        70,
+        26,
+        ID_BOT_TOKEN_REVEAL_BTN,
+        st.font_normal,
+    );
+
+    mk(
+        &c_static,
+        "チャンネル ID:",
+        0,
+        28,
+        497,
+        96,
+        20,
+        0,
+        st.font_normal,
+    );
+    st.channel_id_edit_hwnd = mk(
+        &c_edit,
+        "",
+        WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL as u32,
+        126,
+        494,
+        214,
+        24,
+        ID_CHANNEL_ID_EDIT,
+        st.font_normal,
+    );
+    set_cue_banner(st.channel_id_edit_hwnd, "通知先チャンネル ID (数字)");
+
+    mk(
+        &c_static,
+        "※ 許可サーバー・ユーザー以外は全て無視",
+        0,
+        348,
+        497,
+        266,
+        20,
+        0,
+        st.font_normal,
+    );
+
+    mk(
+        &c_static,
+        "許可サーバーID:",
+        0,
+        28,
+        527,
+        96,
+        20,
+        0,
+        st.font_normal,
+    );
+    st.allowed_guilds_edit_hwnd = mk(
+        &c_edit,
+        "",
+        WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL as u32,
+        126,
+        524,
+        186,
+        24,
+        ID_ALLOWED_GUILDS_EDIT,
+        st.font_normal,
+    );
+    set_cue_banner(st.allowed_guilds_edit_hwnd, "必須 / カンマ区切りで複数可");
+
+    mk(
+        &c_static,
+        "許可ユーザーID:",
+        0,
+        320,
+        527,
+        100,
+        20,
+        0,
+        st.font_normal,
+    );
+    st.allowed_users_edit_hwnd = mk(
+        &c_edit,
+        "",
+        WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL as u32,
+        422,
+        524,
+        192,
+        24,
+        ID_ALLOWED_USERS_EDIT,
+        st.font_normal,
+    );
+    set_cue_banner(st.allowed_users_edit_hwnd, "必須 / カンマ区切りで複数可");
+
+    st.allow_shutdown_chk_hwnd = mk(
+        &c_button,
+        "Discord からの PC シャットダウンを許可する（確認ボタン＋30秒猶予付き）",
+        WS_TABSTOP | BS_AUTOCHECKBOX as u32,
+        28,
+        556,
+        586,
+        22,
+        ID_ALLOW_SHUTDOWN_CHK,
         st.font_normal,
     );
 
@@ -876,7 +1197,7 @@ unsafe fn build_settings_controls(hwnd: HWND, st: &mut SettingsWindowState) {
         "定期通知間隔:",
         0,
         28,
-        460,
+        587,
         96,
         20,
         0,
@@ -887,33 +1208,43 @@ unsafe fn build_settings_controls(hwnd: HWND, st: &mut SettingsWindowState) {
         "30",
         WS_BORDER | WS_TABSTOP | ES_NUMBER as u32,
         126,
-        457,
+        584,
         64,
         22,
         ID_DISCORD_INTERVAL_EDIT,
         st.font_normal,
     );
-    mk(&c_static, "分ごと", 0, 196, 460, 56, 20, 0, st.font_normal);
+    mk(&c_static, "分ごと", 0, 196, 587, 56, 20, 0, st.font_normal);
 
     st.notify_state_chk_hwnd = mk(
         &c_button,
         "スリープ防止の開始・終了時にも通知する",
         WS_TABSTOP | BS_AUTOCHECKBOX as u32,
         264,
-        457,
-        340,
+        584,
+        348,
         22,
         ID_NOTIFY_STATE_CHK,
         st.font_normal,
     );
 
-    mk(&c_static, "表示する PC 名:", 0, 28, 492, 96, 20, 0, st.font_normal);
+    mk(
+        &c_static,
+        "表示する PC 名:",
+        0,
+        28,
+        617,
+        96,
+        20,
+        0,
+        st.font_normal,
+    );
     st.device_edit_hwnd = mk(
         &c_edit,
         "",
         WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL as u32,
         126,
-        489,
+        614,
         488,
         24,
         ID_DEVICE_EDIT,
@@ -921,18 +1252,18 @@ unsafe fn build_settings_controls(hwnd: HWND, st: &mut SettingsWindowState) {
     );
     set_cue_banner(st.device_edit_hwnd, "空欄の場合は Windows の PC 名を使用");
 
-    st.test_btn_hwnd = mk(
+    mk(
         &c_button,
         "テスト通知を送信",
         WS_TABSTOP | BS_PUSHBUTTON as u32,
         28,
-        526,
+        648,
         142,
         28,
         ID_TEST_BTN,
         st.font_normal,
     );
-    st.test_result_hwnd = mk(&c_static, "", 0, 180, 531, 434, 44, 0, st.font_normal);
+    st.test_result_hwnd = mk(&c_static, "", 0, 180, 652, 434, 48, 0, st.font_normal);
 
     // --- Footer ---
     mk(
@@ -940,7 +1271,7 @@ unsafe fn build_settings_controls(hwnd: HWND, st: &mut SettingsWindowState) {
         "設定フォルダ",
         WS_TABSTOP | BS_PUSHBUTTON as u32,
         14,
-        600,
+        722,
         104,
         30,
         ID_FOLDER_BTN,
@@ -951,21 +1282,21 @@ unsafe fn build_settings_controls(hwnd: HWND, st: &mut SettingsWindowState) {
         "今すぐチェック",
         WS_TABSTOP | BS_PUSHBUTTON as u32,
         124,
-        600,
+        722,
         110,
         30,
         ID_CHECK_NOW_BTN,
         st.font_normal,
     );
 
-    st.save_feedback_hwnd = mk(&c_static, "", 0, 242, 606, 152, 22, 0, st.font_normal);
+    st.save_feedback_hwnd = mk(&c_static, "", 0, 242, 728, 152, 22, 0, st.font_normal);
 
     mk(
         &c_button,
         "保存して適用",
         WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
         400,
-        600,
+        722,
         118,
         30,
         ID_SAVE_BTN,
@@ -976,7 +1307,7 @@ unsafe fn build_settings_controls(hwnd: HWND, st: &mut SettingsWindowState) {
         "トレイにしまう",
         WS_TABSTOP | BS_PUSHBUTTON as u32,
         524,
-        600,
+        722,
         106,
         30,
         ID_HIDE_BTN,
