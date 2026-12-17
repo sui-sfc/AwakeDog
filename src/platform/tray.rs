@@ -8,7 +8,9 @@ use std::thread::{self, JoinHandle};
 use windows_sys::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::WaitForSingleObject;
-use windows_sys::Win32::UI::Controls::{InitCommonControlsEx, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX};
+use windows_sys::Win32::UI::Controls::{
+    InitCommonControlsEx, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX,
+};
 use windows_sys::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
@@ -26,26 +28,35 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_ENDSESSION, WM_LBUTTONDBLCLK, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
 };
 
+use crate::core::bot_protocol::{
+    build_ephemeral_text_response, build_shutdown_prompt_response,
+    build_shutdown_scheduled_response, build_status_interaction_response,
+    build_update_message_text_response, is_user_authorized, BotAction, DiscordInteraction,
+};
 use crate::core::coordinator::{AwakeCoordinator, AwakeState, MonitorSnapshot, SystemClock};
-use crate::core::discord::NotificationResult;
-use crate::core::settings::{AppSettings, SettingsStore};
+use crate::core::discord::{is_valid_bot_token, DiscordTarget, NotificationResult};
+use crate::core::settings::{AppSettings, DiscordMode, SettingsStore};
 use crate::core::time_fmt::{format_local_hms, now_epoch_secs};
+use crate::platform::discord_bot::{BotConnectionState, BotGatewaySignal, DiscordBotRunner};
 use crate::platform::icon::create_state_icon;
 use crate::platform::process::WindowsProcessScanner;
 use crate::platform::settings_ui::{SettingsWindow, UiAction};
+use crate::platform::shutdown;
 use crate::platform::sleep::WindowsSleepPreventer;
 use crate::platform::startup;
 use crate::platform::win_util::{show_message, to_wide};
-use crate::platform::winhttp::WinHttpNotifier;
+use crate::platform::winhttp::{self, WinHttpNotifier};
 
 const TRAY_CLASS: &str = "AwakeDog_TrayHost";
 const TRAY_ICON_ID: u32 = 1;
 const POLL_TIMER_ID: usize = 1;
+const SHUTDOWN_DELAY_SECS: u32 = 30;
 
 const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
 const WM_APP_UI_ACTION: u32 = WM_APP + 2;
 const WM_APP_WORKER_EVENT: u32 = WM_APP + 3;
 const WM_APP_SHOW_SETTINGS: u32 = WM_APP + 4;
+const WM_APP_BOT_SIGNAL: u32 = WM_APP + 5;
 
 const IDM_STATUS: usize = 1001;
 const IDM_OPEN_SETTINGS: usize = 1002;
@@ -56,9 +67,14 @@ const IDM_EXIT: usize = 1006;
 
 enum WorkerCommand {
     Poll,
-    UpdateSettings(AppSettings),
+    UpdateSettings {
+        settings: AppSettings,
+        stop_reason: Option<String>,
+        suppress_state_notification: bool,
+        reply_interaction: Option<(DiscordInteraction, String, bool)>,
+    },
     SendTest {
-        webhook_url: String,
+        target: DiscordTarget,
         device_name: String,
     },
     ReleaseSleep,
@@ -79,6 +95,7 @@ struct TrayState {
     settings_store: SettingsStore,
     current_settings: AppSettings,
     current_snapshot: MonitorSnapshot,
+    bot_state: BotConnectionState,
 
     active_icon: HICON,
     idle_icon: HICON,
@@ -90,6 +107,10 @@ struct TrayState {
     worker_event_rx: Receiver<WorkerEvent>,
     worker_handle: Option<JoinHandle<()>>,
     poll_in_flight: Arc<AtomicBool>,
+
+    bot_signal_tx: Sender<BotGatewaySignal>,
+    bot_signal_rx: Receiver<BotGatewaySignal>,
+    bot_runner: Option<DiscordBotRunner>,
 
     settings_window: Option<SettingsWindow>,
 }
@@ -159,6 +180,7 @@ pub fn run_tray_app(start_minimized: bool, show_event: HANDLE) {
     let (ui_action_tx, ui_action_rx) = mpsc::channel();
     let (worker_tx, worker_rx) = mpsc::channel();
     let (worker_event_tx, worker_event_rx) = mpsc::channel();
+    let (bot_signal_tx, bot_signal_rx) = mpsc::channel();
     let poll_in_flight = Arc::new(AtomicBool::new(false));
     let shutting_down = Arc::new(AtomicBool::new(false));
 
@@ -176,6 +198,7 @@ pub fn run_tray_app(start_minimized: bool, show_event: HANDLE) {
         settings_store,
         current_settings: initial_settings.clone(),
         current_snapshot: initial_snapshot,
+        bot_state: BotConnectionState::Inactive,
         active_icon: create_state_icon(AwakeState::PreventingSleep),
         idle_icon: create_state_icon(AwakeState::Idle),
         disabled_icon: create_state_icon(AwakeState::Disabled),
@@ -185,6 +208,9 @@ pub fn run_tray_app(start_minimized: bool, show_event: HANDLE) {
         worker_event_rx,
         worker_handle: Some(worker_handle),
         poll_in_flight,
+        bot_signal_tx,
+        bot_signal_rx,
+        bot_runner: None,
         settings_window: None,
     });
 
@@ -199,6 +225,9 @@ pub fn run_tray_app(start_minimized: bool, show_event: HANDLE) {
             None,
         );
     }
+
+    // Start Discord Bot Gateway if Bot mode is configured.
+    sync_bot_runner(&mut state);
 
     // Listen for second-instance activation signal.
     if !show_event.is_null() {
@@ -219,7 +248,6 @@ pub fn run_tray_app(start_minimized: bool, show_event: HANDLE) {
             });
     }
 
-    // Trigger immediate first poll.
     enqueue_poll(&state);
 
     let should_minimize = start_minimized || (!is_first_launch && initial_settings.start_minimized);
@@ -238,6 +266,9 @@ pub fn run_tray_app(start_minimized: bool, show_event: HANDLE) {
         shutting_down.store(true, Ordering::SeqCst);
         KillTimer(hwnd, POLL_TIMER_ID);
         remove_tray_icon(hwnd);
+        if let Some(mut bot) = state.bot_runner.take() {
+            bot.stop();
+        }
         if let Some(mut win) = state.settings_window.take() {
             win.destroy();
         }
@@ -257,6 +288,49 @@ pub fn run_tray_app(start_minimized: bool, show_event: HANDLE) {
             DestroyIcon(state.disabled_icon);
         }
     }
+}
+
+fn sync_bot_runner(state: &mut TrayState) {
+    let want_bot = state.current_settings.discord_mode == DiscordMode::Bot
+        && is_valid_bot_token(&state.current_settings.discord_bot_token);
+
+    if !want_bot {
+        if let Some(mut runner) = state.bot_runner.take() {
+            runner.stop();
+        }
+        state.bot_state = BotConnectionState::Inactive;
+        if let Some(win) = &mut state.settings_window {
+            win.update_bot_state(BotConnectionState::Inactive);
+        }
+        return;
+    }
+
+    let desired_token = state.current_settings.discord_bot_token.as_str();
+    let already_running_same_token = state
+        .bot_runner
+        .as_ref()
+        .map(|r| r.token() == desired_token)
+        .unwrap_or(false);
+
+    if already_running_same_token {
+        return;
+    }
+
+    if let Some(mut runner) = state.bot_runner.take() {
+        runner.stop();
+    }
+
+    state.bot_state = BotConnectionState::Connecting;
+    if let Some(win) = &mut state.settings_window {
+        win.update_bot_state(BotConnectionState::Connecting);
+    }
+
+    state.bot_runner = Some(DiscordBotRunner::start(
+        desired_token,
+        state.hwnd,
+        WM_APP_BOT_SIGNAL,
+        state.bot_signal_tx.clone(),
+    ));
 }
 
 fn spawn_worker(
@@ -287,21 +361,44 @@ fn spawn_worker(
                             PostMessageW(tray_hwnd_raw as HWND, WM_APP_WORKER_EVENT, 0, 0);
                         }
                     }
-                    WorkerCommand::UpdateSettings(new_settings) => {
-                        let snap = coordinator.update_settings(new_settings);
+                    WorkerCommand::UpdateSettings {
+                        settings,
+                        stop_reason,
+                        suppress_state_notification,
+                        reply_interaction,
+                    } => {
+                        let device_name = settings.effective_device_name();
+                        let allow_shutdown = settings.allow_remote_shutdown;
+                        let snap = coordinator.update_settings_with_options(
+                            settings,
+                            stop_reason.as_deref(),
+                            suppress_state_notification,
+                        );
+                        if let Some((interaction, headline, _)) = reply_interaction {
+                            let body = build_status_interaction_response(
+                                &snap,
+                                &device_name,
+                                now_epoch_secs(),
+                                allow_shutdown,
+                                Some(&headline),
+                            );
+                            let _ = winhttp::respond_to_interaction(
+                                &interaction.id,
+                                &interaction.token,
+                                &body,
+                            );
+                        }
                         let _ = event_tx.send(WorkerEvent::Snapshot(snap));
                         unsafe {
                             PostMessageW(tray_hwnd_raw as HWND, WM_APP_WORKER_EVENT, 0, 0);
                         }
                     }
                     WorkerCommand::SendTest {
-                        webhook_url,
+                        target,
                         device_name,
                     } => {
-                        let result = coordinator.send_test_notification(
-                            Some(&webhook_url),
-                            Some(&device_name),
-                        );
+                        let result =
+                            coordinator.send_test_notification(Some(target), Some(&device_name));
                         let snap = coordinator.current_snapshot();
                         let _ = event_tx.send(WorkerEvent::TestResult {
                             result,
@@ -345,6 +442,7 @@ fn open_settings_window(state: &mut TrayState) {
             state.active_icon,
             &state.current_settings,
             &state.current_snapshot,
+            state.bot_state.clone(),
         );
     }
     if let Some(win) = &state.settings_window {
@@ -440,6 +538,22 @@ unsafe extern "system" fn tray_wnd_proc(
                 }
                 return 0;
             }
+            WM_APP_BOT_SIGNAL => {
+                while let Ok(sig) = state.bot_signal_rx.try_recv() {
+                    match sig {
+                        BotGatewaySignal::StateChanged(bot_state) => {
+                            state.bot_state = bot_state.clone();
+                            if let Some(win) = &mut state.settings_window {
+                                win.update_bot_state(bot_state);
+                            }
+                        }
+                        BotGatewaySignal::Interaction(interaction) => {
+                            handle_bot_interaction(state, interaction);
+                        }
+                    }
+                }
+                return 0;
+            }
             WM_APP_SHOW_SETTINGS => {
                 open_settings_window(state);
                 return 0;
@@ -457,6 +571,133 @@ unsafe extern "system" fn tray_wnd_proc(
     }
 
     DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+fn handle_bot_interaction(state: &mut TrayState, interaction: DiscordInteraction) {
+    if !is_user_authorized(
+        &interaction.user_id,
+        &state.current_settings.discord_allowed_user_ids,
+    ) {
+        let body = build_ephemeral_text_response("⛔ この操作を実行する権限がありません。");
+        spawn_interaction_reply(interaction, body);
+        return;
+    }
+
+    let device_name = state.current_settings.effective_device_name();
+    let allow_shutdown = state.current_settings.allow_remote_shutdown;
+
+    match interaction.action {
+        BotAction::Status => {
+            let body = build_status_interaction_response(
+                &state.current_snapshot,
+                &device_name,
+                now_epoch_secs(),
+                allow_shutdown,
+                None,
+            );
+            spawn_interaction_reply(interaction, body);
+        }
+        BotAction::SleepOff => {
+            state.current_settings.sleep_prevention_enabled = false;
+            let _ = state.settings_store.save(&state.current_settings);
+            let headline = format!(
+                "🛑 {} の操作によりスリープ防止をオフにしました",
+                interaction.username
+            );
+            let _ = state.worker_tx.send(WorkerCommand::UpdateSettings {
+                settings: state.current_settings.clone(),
+                stop_reason: Some(headline.clone()),
+                suppress_state_notification: true,
+                reply_interaction: Some((interaction, headline, allow_shutdown)),
+            });
+        }
+        BotAction::SleepOn => {
+            state.current_settings.sleep_prevention_enabled = true;
+            let _ = state.settings_store.save(&state.current_settings);
+            let headline = format!(
+                "▶️ {} の操作によりスリープ防止をオンにしました",
+                interaction.username
+            );
+            let _ = state.worker_tx.send(WorkerCommand::UpdateSettings {
+                settings: state.current_settings.clone(),
+                stop_reason: None,
+                suppress_state_notification: true,
+                reply_interaction: Some((interaction, headline, allow_shutdown)),
+            });
+        }
+        BotAction::ShutdownAsk => {
+            if !allow_shutdown {
+                let body = build_ephemeral_text_response(
+                    "⛔ Discord からの PC シャットダウンは現在オフになっています。\nPC 側の AwakeDog 設定画面で「PC シャットダウンを許可する」を有効にしてください。",
+                );
+                spawn_interaction_reply(interaction, body);
+            } else {
+                let body = build_shutdown_prompt_response(&device_name);
+                spawn_interaction_reply(interaction, body);
+            }
+        }
+        BotAction::ShutdownConfirm => {
+            if !allow_shutdown {
+                let body = build_ephemeral_text_response(
+                    "⛔ PC シャットダウンは設定で無効になっています。",
+                );
+                spawn_interaction_reply(interaction, body);
+                return;
+            }
+
+            let actor = interaction.username.clone();
+            let _ = thread::Builder::new()
+                .name("awakedog-shutdown".to_string())
+                .spawn(move || {
+                    let body = match shutdown::schedule_shutdown(SHUTDOWN_DELAY_SECS) {
+                        Ok(()) => build_shutdown_scheduled_response(
+                            &device_name,
+                            &actor,
+                            SHUTDOWN_DELAY_SECS,
+                        ),
+                        Err(err) => build_ephemeral_text_response(&format!("⚠️ {err}")),
+                    };
+                    let _ = winhttp::respond_to_interaction(
+                        &interaction.id,
+                        &interaction.token,
+                        &body,
+                    );
+                });
+        }
+        BotAction::ShutdownCancelPrompt => {
+            let body = build_update_message_text_response("PC シャットダウンをキャンセルしました。");
+            spawn_interaction_reply(interaction, body);
+        }
+        BotAction::ShutdownAbort => {
+            let _ = thread::Builder::new()
+                .name("awakedog-shutdown-abort".to_string())
+                .spawn(move || {
+                    let body = match shutdown::abort_shutdown() {
+                        Ok(()) => build_ephemeral_text_response(
+                            "✅ 予約中の PC シャットダウンを中止しました。",
+                        ),
+                        Err(err) => build_ephemeral_text_response(&format!("ℹ️ {err}")),
+                    };
+                    let _ = winhttp::respond_to_interaction(
+                        &interaction.id,
+                        &interaction.token,
+                        &body,
+                    );
+                });
+        }
+    }
+}
+
+fn spawn_interaction_reply(interaction: DiscordInteraction, response_json: String) {
+    let _ = thread::Builder::new()
+        .name("awakedog-bot-reply".to_string())
+        .spawn(move || {
+            let _ = winhttp::respond_to_interaction(
+                &interaction.id,
+                &interaction.token,
+                &response_json,
+            );
+        });
 }
 
 unsafe fn handle_ui_action(state: &mut TrayState, action: UiAction) {
@@ -483,9 +724,15 @@ unsafe fn handle_ui_action(state: &mut TrayState, action: UiAction) {
                 new_settings.poll_interval_seconds * 1_000,
                 None,
             );
-            let _ = state
-                .worker_tx
-                .send(WorkerCommand::UpdateSettings(new_settings.clone()));
+
+            sync_bot_runner(state);
+
+            let _ = state.worker_tx.send(WorkerCommand::UpdateSettings {
+                settings: new_settings.clone(),
+                stop_reason: None,
+                suppress_state_notification: false,
+                reply_interaction: None,
+            });
 
             if let Some(win) = &mut state.settings_window {
                 win.load_settings(&new_settings);
@@ -498,11 +745,11 @@ unsafe fn handle_ui_action(state: &mut TrayState, action: UiAction) {
         UiAction::ToggleSleep(enabled) => apply_toggle_sleep(state, enabled),
         UiAction::ToggleDiscord(enabled) => apply_toggle_discord(state, enabled),
         UiAction::SendTest {
-            webhook_url,
+            target,
             device_name,
         } => {
             let _ = state.worker_tx.send(WorkerCommand::SendTest {
-                webhook_url,
+                target,
                 device_name,
             });
         }
@@ -528,17 +775,23 @@ unsafe fn handle_ui_action(state: &mut TrayState, action: UiAction) {
 fn apply_toggle_sleep(state: &mut TrayState, enabled: bool) {
     state.current_settings.sleep_prevention_enabled = enabled;
     let _ = state.settings_store.save(&state.current_settings);
-    let _ = state
-        .worker_tx
-        .send(WorkerCommand::UpdateSettings(state.current_settings.clone()));
+    let _ = state.worker_tx.send(WorkerCommand::UpdateSettings {
+        settings: state.current_settings.clone(),
+        stop_reason: None,
+        suppress_state_notification: false,
+        reply_interaction: None,
+    });
 }
 
 fn apply_toggle_discord(state: &mut TrayState, enabled: bool) {
     state.current_settings.discord_webhook_enabled = enabled;
     let _ = state.settings_store.save(&state.current_settings);
-    let _ = state
-        .worker_tx
-        .send(WorkerCommand::UpdateSettings(state.current_settings.clone()));
+    let _ = state.worker_tx.send(WorkerCommand::UpdateSettings {
+        settings: state.current_settings.clone(),
+        stop_reason: None,
+        suppress_state_notification: false,
+        reply_interaction: None,
+    });
 }
 
 unsafe fn show_tray_context_menu(state: &TrayState) {

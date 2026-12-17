@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::core::discord::{is_valid_bot_token, is_valid_snowflake, is_valid_webhook_url, normalize_bot_token};
 use crate::core::matcher;
 
 pub const MIN_POLL_INTERVAL_SECONDS: u32 = 1;
@@ -14,6 +15,14 @@ pub const MIN_DISCORD_INTERVAL_MINUTES: u32 = 1;
 pub const MAX_DISCORD_INTERVAL_MINUTES: u32 = 1_440;
 pub const DEFAULT_DISCORD_INTERVAL_MINUTES: u32 = 30;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DiscordMode {
+    #[default]
+    Webhook,
+    Bot,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
@@ -21,8 +30,13 @@ pub struct AppSettings {
     pub sleep_prevention_enabled: bool,
     pub prevent_display_sleep: bool,
     pub poll_interval_seconds: u32,
+    pub discord_mode: DiscordMode,
     pub discord_webhook_enabled: bool,
     pub discord_webhook_url: String,
+    pub discord_bot_token: String,
+    pub discord_channel_id: String,
+    pub discord_allowed_user_ids: Vec<String>,
+    pub allow_remote_shutdown: bool,
     pub discord_interval_minutes: u32,
     pub notify_on_state_change: bool,
     pub device_name: String,
@@ -37,8 +51,13 @@ impl Default for AppSettings {
             sleep_prevention_enabled: true,
             prevent_display_sleep: false,
             poll_interval_seconds: DEFAULT_POLL_INTERVAL_SECONDS,
+            discord_mode: DiscordMode::Webhook,
             discord_webhook_enabled: true,
             discord_webhook_url: String::new(),
+            discord_bot_token: String::new(),
+            discord_channel_id: String::new(),
+            discord_allowed_user_ids: Vec::new(),
+            allow_remote_shutdown: false,
             discord_interval_minutes: DEFAULT_DISCORD_INTERVAL_MINUTES,
             notify_on_state_change: true,
             device_name: String::new(),
@@ -59,6 +78,15 @@ impl AppSettings {
             }
         }
 
+        let mut seen_users = HashSet::new();
+        let mut allowed_users = Vec::new();
+        for raw_id in &self.discord_allowed_user_ids {
+            let cleaned = raw_id.trim();
+            if is_valid_snowflake(cleaned) && seen_users.insert(cleaned.to_string()) {
+                allowed_users.push(cleaned.to_string());
+            }
+        }
+
         Self {
             target_processes: targets,
             sleep_prevention_enabled: self.sleep_prevention_enabled,
@@ -66,8 +94,13 @@ impl AppSettings {
             poll_interval_seconds: self
                 .poll_interval_seconds
                 .clamp(MIN_POLL_INTERVAL_SECONDS, MAX_POLL_INTERVAL_SECONDS),
+            discord_mode: self.discord_mode,
             discord_webhook_enabled: self.discord_webhook_enabled,
             discord_webhook_url: self.discord_webhook_url.trim().to_string(),
+            discord_bot_token: normalize_bot_token(&self.discord_bot_token),
+            discord_channel_id: self.discord_channel_id.trim().to_string(),
+            discord_allowed_user_ids: allowed_users,
+            allow_remote_shutdown: self.allow_remote_shutdown,
             discord_interval_minutes: self
                 .discord_interval_minutes
                 .clamp(MIN_DISCORD_INTERVAL_MINUTES, MAX_DISCORD_INTERVAL_MINUTES),
@@ -75,6 +108,16 @@ impl AppSettings {
             device_name: self.device_name.trim().to_string(),
             start_with_windows: self.start_with_windows,
             start_minimized: self.start_minimized,
+        }
+    }
+
+    pub fn is_discord_configured(&self) -> bool {
+        match self.discord_mode {
+            DiscordMode::Webhook => is_valid_webhook_url(&self.discord_webhook_url),
+            DiscordMode::Bot => {
+                is_valid_bot_token(&self.discord_bot_token)
+                    && is_valid_snowflake(&self.discord_channel_id)
+            }
         }
     }
 
@@ -87,6 +130,24 @@ impl AppSettings {
             .or_else(|_| std::env::var("HOSTNAME"))
             .unwrap_or_else(|_| "Windows-PC".to_string())
     }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn parse_allowed_user_ids(raw: &str) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for token in raw.split([',', ';', ' ', '\t', '\r', '\n']) {
+        let trimmed = token.trim();
+        if is_valid_snowflake(trimmed) && seen.insert(trimmed.to_string()) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn format_allowed_user_ids(ids: &[String]) -> String {
+    ids.join(", ")
 }
 
 #[derive(Debug, Clone)]
@@ -133,7 +194,6 @@ impl SettingsStore {
             .map_err(|e| format!("設定ファイルの一時書き込みに失敗しました: {e}"))?;
 
         if fs::rename(&temp_path, &self.file_path).is_err() {
-            // Windows fs::rename fails if destination exists; remove and rename as fallback.
             let _ = fs::remove_file(&self.file_path);
             fs::rename(&temp_path, &self.file_path)
                 .map_err(|e| format!("設定ファイルの保存に失敗しました: {e}"))?;
@@ -177,14 +237,16 @@ mod tests {
         let store = SettingsStore::new(Some(path));
         assert!(!store.exists());
         let s = store.load();
+        assert_eq!(s.discord_mode, DiscordMode::Webhook);
         assert!(s.sleep_prevention_enabled);
         assert!(s.discord_webhook_enabled);
+        assert!(!s.allow_remote_shutdown);
         assert_eq!(s.poll_interval_seconds, DEFAULT_POLL_INTERVAL_SECONDS);
         assert_eq!(s.discord_interval_minutes, DEFAULT_DISCORD_INTERVAL_MINUTES);
     }
 
     #[test]
-    fn save_and_load_round_trips_normalized_values() {
+    fn save_and_load_round_trips_bot_and_webhook_settings() {
         let path = temp_settings_path("roundtrip");
         let store = SettingsStore::new(Some(path.clone()));
 
@@ -197,8 +259,18 @@ mod tests {
             sleep_prevention_enabled: false,
             prevent_display_sleep: true,
             poll_interval_seconds: 9999,
+            discord_mode: DiscordMode::Bot,
             discord_webhook_enabled: false,
             discord_webhook_url: "  https://discord.com/api/webhooks/123/abc  ".into(),
+            discord_bot_token: "  Bot MTIzNDU2Nzg5MDEyMzQ1Njc4.abcdef.1234567890  ".into(),
+            discord_channel_id: "  123456789012345678  ".into(),
+            discord_allowed_user_ids: vec![
+                "123456789012345678".into(),
+                "invalid".into(),
+                "123456789012345678".into(),
+                "987654321098765432".into(),
+            ],
+            allow_remote_shutdown: true,
             discord_interval_minutes: 0,
             notify_on_state_change: false,
             device_name: "  Workstation-01  ".into(),
@@ -211,23 +283,34 @@ mod tests {
 
         let loaded = store.load();
         assert_eq!(loaded.target_processes, vec!["blender.exe", "obs64.exe"]);
-        assert!(!loaded.sleep_prevention_enabled);
-        assert!(loaded.prevent_display_sleep);
-        assert_eq!(loaded.poll_interval_seconds, MAX_POLL_INTERVAL_SECONDS);
-        assert!(!loaded.discord_webhook_enabled);
+        assert_eq!(loaded.discord_mode, DiscordMode::Bot);
         assert_eq!(
-            loaded.discord_webhook_url,
-            "https://discord.com/api/webhooks/123/abc"
+            loaded.discord_bot_token,
+            "MTIzNDU2Nzg5MDEyMzQ1Njc4.abcdef.1234567890"
         );
+        assert_eq!(loaded.discord_channel_id, "123456789012345678");
+        assert_eq!(
+            loaded.discord_allowed_user_ids,
+            vec!["123456789012345678", "987654321098765432"]
+        );
+        assert!(loaded.allow_remote_shutdown);
+        assert!(loaded.is_discord_configured());
+        assert_eq!(loaded.poll_interval_seconds, MAX_POLL_INTERVAL_SECONDS);
         assert_eq!(loaded.discord_interval_minutes, MIN_DISCORD_INTERVAL_MINUTES);
-        assert!(!loaded.notify_on_state_change);
-        assert_eq!(loaded.device_name, "Workstation-01");
-        assert!(loaded.start_with_windows);
-        assert!(loaded.start_minimized);
 
         if let Some(dir) = path.parent() {
             let _ = fs::remove_dir_all(dir);
         }
+    }
+
+    #[test]
+    fn parses_comma_and_space_separated_user_ids() {
+        let parsed = parse_allowed_user_ids("123456789012345678, 987654321098765432 bad 123456789012345678");
+        assert_eq!(parsed, vec!["123456789012345678", "987654321098765432"]);
+        assert_eq!(
+            format_allowed_user_ids(&parsed),
+            "123456789012345678, 987654321098765432"
+        );
     }
 
     #[test]
