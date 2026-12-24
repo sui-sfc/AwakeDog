@@ -2,21 +2,29 @@ use std::ptr::{null, null_mut};
 use std::sync::mpsc::Sender;
 use std::sync::Once;
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::{DeleteObject, InvalidateRect, HFONT, COLOR_BTNFACE};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{
+    CreatePen, CreateSolidBrush, DeleteObject, DrawFocusRect, DrawTextW, FillRect,
+    GetSysColorBrush, InvalidateRect, RoundRect, SelectObject, SetBkMode, SetTextColor,
+    COLOR_BTNFACE, DT_CENTER, DT_LEFT, DT_SINGLELINE, DT_VCENTER, HDC, HFONT, PS_SOLID,
+    TRANSPARENT,
+};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::Controls::{EM_SETCUEBANNER, EM_SETPASSWORDCHAR};
+use windows_sys::Win32::UI::Controls::{
+    DRAWITEMSTRUCT, EM_SETCUEBANNER, EM_SETPASSWORDCHAR, ODS_FOCUS, ODS_SELECTED,
+};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, IsIconic, LoadCursorW,
     PostMessageW, RegisterClassW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW, ShowWindow,
     BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_AUTORADIOBUTTON, BS_DEFPUSHBUTTON, BS_GROUPBOX,
-    BS_PUSHBUTTON, CS_HREDRAW, CS_VREDRAW, ES_AUTOHSCROLL, ES_NUMBER, ES_PASSWORD, GWLP_USERDATA,
-    HICON, IDC_ARROW, LBS_EXTENDEDSEL, LBS_NOINTEGRALHEIGHT, LB_ADDSTRING, LB_DELETESTRING,
-    LB_GETCOUNT, LB_GETSELCOUNT, LB_GETSELITEMS, LB_GETTEXT, LB_GETTEXTLEN, LB_RESETCONTENT,
-    MB_ICONWARNING, MB_OK, SW_HIDE, SW_RESTORE, SW_SHOW, WM_CLOSE, WM_COMMAND, WM_DESTROY,
-    WM_SETFONT, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_GROUP, WS_MINIMIZEBOX,
-    WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    BS_OWNERDRAW, BS_PUSHBUTTON, CS_HREDRAW, CS_VREDRAW, ES_AUTOHSCROLL, ES_NUMBER, ES_PASSWORD,
+    GWLP_USERDATA, HICON, IDC_ARROW, LBS_EXTENDEDSEL, LBS_NOINTEGRALHEIGHT, LB_ADDSTRING,
+    LB_DELETESTRING, LB_GETCOUNT, LB_GETSELCOUNT, LB_GETSELITEMS, LB_GETTEXT, LB_GETTEXTLEN,
+    LB_RESETCONTENT, MB_ICONWARNING, MB_OK, SW_HIDE, SW_RESTORE, SW_SHOW, WM_CLOSE, WM_COMMAND,
+    WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_SETFONT, WNDCLASSW, WS_BORDER, WS_CAPTION,
+    WS_CHILD, WS_GROUP, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    WS_VSCROLL,
 };
 
 use crate::core::coordinator::{AwakeState, MonitorSnapshot};
@@ -101,6 +109,7 @@ struct SettingsWindowState {
 
     font_normal: HFONT,
     font_bold: HFONT,
+    font_badge: HFONT,
     font_title: HFONT,
 
     // Status controls
@@ -184,6 +193,7 @@ impl SettingsWindow {
             last_snapshot: initial_snapshot.clone(),
             font_normal: null_mut(),
             font_bold: null_mut(),
+            font_badge: null_mut(),
             font_title: null_mut(),
             status_title_hwnd: null_mut(),
             status_detail_hwnd: null_mut(),
@@ -398,6 +408,10 @@ impl SettingsWindow {
         set_window_text(self.state.status_title_hwnd, &title);
         set_window_text(self.state.status_detail_hwnd, &detail);
         set_window_text(self.state.webhook_status_hwnd, &webhook_line);
+        unsafe {
+            InvalidateRect(self.state.status_title_hwnd, null(), 1);
+            InvalidateRect(self.state.webhook_status_hwnd, null(), 1);
+        }
     }
 
     pub fn set_save_feedback(&self, text: &str) {
@@ -440,6 +454,49 @@ unsafe extern "system" fn settings_wnd_proc(
             }
             0
         }
+        WM_DRAWITEM => {
+            let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut SettingsWindowState;
+            if let Some(state) = state_ptr.as_ref() {
+                if lparam != 0 {
+                    let dis = &*(lparam as *const DRAWITEMSTRUCT);
+                    if draw_toggle_button(hwnd, dis, state) {
+                        return 1;
+                    }
+                }
+            }
+            0
+        }
+        WM_CTLCOLORSTATIC => {
+            let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut SettingsWindowState;
+            if let Some(state) = state_ptr.as_ref() {
+                let ctrl = lparam as HWND;
+                let hdc = wparam as HDC;
+                if ctrl == state.status_title_hwnd {
+                    let color = match state.last_snapshot.state {
+                        AwakeState::PreventingSleep => rgb(21, 128, 61), // Deep emerald green
+                        AwakeState::Idle => rgb(29, 78, 216),            // Calm blue
+                        AwakeState::Disabled => rgb(185, 28, 28),        // Clear red
+                    };
+                    SetTextColor(hdc, color);
+                    SetBkMode(hdc, TRANSPARENT as i32);
+                    return GetSysColorBrush(COLOR_BTNFACE) as LRESULT;
+                } else if ctrl == state.webhook_status_hwnd {
+                    let color = if state.last_snapshot.last_notification_error.is_some() {
+                        rgb(185, 28, 28) // Red on error
+                    } else if !state.last_snapshot.discord_webhook_enabled {
+                        rgb(185, 28, 28) // Red when notifications are OFF
+                    } else if !state.last_snapshot.is_webhook_configured {
+                        rgb(100, 116, 139) // Slate when not yet configured
+                    } else {
+                        rgb(21, 128, 61) // Green when notifications are ON and configured
+                    };
+                    SetTextColor(hdc, color);
+                    SetBkMode(hdc, TRANSPARENT as i32);
+                    return GetSysColorBrush(COLOR_BTNFACE) as LRESULT;
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_CLOSE => {
             let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut SettingsWindowState;
             if let Some(state) = state_ptr.as_ref() {
@@ -461,6 +518,10 @@ unsafe extern "system" fn settings_wnd_proc(
                 if !state.font_bold.is_null() {
                     DeleteObject(state.font_bold as _);
                     state.font_bold = null_mut();
+                }
+                if !state.font_badge.is_null() {
+                    DeleteObject(state.font_badge as _);
+                    state.font_badge = null_mut();
                 }
                 if !state.font_title.is_null() {
                     DeleteObject(state.font_title as _);
@@ -694,19 +755,177 @@ unsafe fn collect_settings(state: &SettingsWindowState) -> AppSettings {
     .normalized()
 }
 
+const fn rgb(r: u8, g: u8, b: u8) -> u32 {
+    (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
+}
+
 fn update_toggle_labels(state: &SettingsWindowState) {
     let sleep_text = if state.current_sleep_enabled {
-        "● スリープ防止: ON（クリックでオフ）"
+        "ON スリープ防止（クリックでオフ）"
     } else {
-        "○ スリープ防止: OFF（クリックでオン）"
+        "OFF スリープ防止（クリックでオン）"
     };
     let discord_text = if state.current_discord_enabled {
-        "● Discord 通知: ON（クリックでオフ）"
+        "ON Discord 通知（クリックでオフ）"
     } else {
-        "○ Discord 通知: OFF（クリックでオン）"
+        "OFF Discord 通知（クリックでオン）"
     };
     set_window_text(state.sleep_toggle_btn, sleep_text);
     set_window_text(state.discord_toggle_btn, discord_text);
+    unsafe {
+        InvalidateRect(state.sleep_toggle_btn, null(), 1);
+        InvalidateRect(state.discord_toggle_btn, null(), 1);
+    }
+}
+
+unsafe fn draw_toggle_button(
+    hwnd: HWND,
+    dis: &DRAWITEMSTRUCT,
+    state: &SettingsWindowState,
+) -> bool {
+    let (enabled, label) = match dis.CtlID as i32 {
+        ID_SLEEP_TOGGLE_BTN => (
+            state.current_sleep_enabled,
+            if state.current_sleep_enabled {
+                "スリープ防止（クリックでオフ）"
+            } else {
+                "スリープ防止（クリックでオン）"
+            },
+        ),
+        ID_DISCORD_TOGGLE_BTN => (
+            state.current_discord_enabled,
+            if state.current_discord_enabled {
+                "Discord 通知（クリックでオフ）"
+            } else {
+                "Discord 通知（クリックでオン）"
+            },
+        ),
+        _ => return false,
+    };
+
+    let hdc = dis.hDC;
+    let rc = dis.rcItem;
+    let pressed = (dis.itemState & ODS_SELECTED) != 0;
+    let focused = (dis.itemState & ODS_FOCUS) != 0;
+    let dpi = window_dpi(hwnd);
+    let s = |v: i32| scale_dpi(v, dpi);
+
+    // Clear corners outside the rounded rectangle using the dialog background color
+    FillRect(hdc, &rc, GetSysColorBrush(COLOR_BTNFACE));
+
+    let (bg_color, border_color, badge_bg, badge_fg, text_fg, badge_text) = if enabled {
+        (
+            if pressed {
+                rgb(21, 128, 61)
+            } else {
+                rgb(22, 163, 74)
+            },
+            rgb(21, 128, 61),
+            rgb(255, 255, 255),
+            rgb(21, 128, 61),
+            rgb(255, 255, 255),
+            "ON",
+        )
+    } else {
+        (
+            if pressed {
+                rgb(254, 202, 202)
+            } else {
+                rgb(254, 226, 226)
+            },
+            rgb(220, 38, 38),
+            rgb(220, 38, 38),
+            rgb(255, 255, 255),
+            rgb(153, 27, 27),
+            "OFF",
+        )
+    };
+
+    let bg_brush = CreateSolidBrush(bg_color);
+    let border_pen = CreatePen(PS_SOLID as i32, 1, border_color);
+    let old_brush = SelectObject(hdc, bg_brush as _);
+    let old_pen = SelectObject(hdc, border_pen as _);
+
+    let radius = s(8);
+    RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, radius, radius);
+
+    // Draw ON/OFF pill badge on the left
+    let pad_x = s(8);
+    let badge_w = s(38);
+    let badge_h = s(18);
+    let badge_x = rc.left + pad_x;
+    let badge_y = rc.top + ((rc.bottom - rc.top) - badge_h) / 2;
+    let mut badge_rc = RECT {
+        left: badge_x,
+        top: badge_y,
+        right: badge_x + badge_w,
+        bottom: badge_y + badge_h,
+    };
+
+    let badge_brush = CreateSolidBrush(badge_bg);
+    let badge_pen = CreatePen(PS_SOLID as i32, 1, badge_bg);
+    SelectObject(hdc, badge_brush as _);
+    SelectObject(hdc, badge_pen as _);
+    let badge_radius = s(6);
+    RoundRect(
+        hdc,
+        badge_rc.left,
+        badge_rc.top,
+        badge_rc.right,
+        badge_rc.bottom,
+        badge_radius,
+        badge_radius,
+    );
+
+    SetBkMode(hdc, TRANSPARENT as i32);
+
+    let old_font = SelectObject(hdc, state.font_badge as _);
+    SetTextColor(hdc, badge_fg);
+    let w_badge = to_wide(badge_text);
+    DrawTextW(
+        hdc,
+        w_badge.as_ptr(),
+        -1,
+        &mut badge_rc,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+    );
+
+    SelectObject(hdc, state.font_bold as _);
+    SetTextColor(hdc, text_fg);
+    let mut text_rc = RECT {
+        left: badge_rc.right + s(8),
+        top: rc.top,
+        right: rc.right - pad_x,
+        bottom: rc.bottom,
+    };
+    let w_label = to_wide(label);
+    DrawTextW(
+        hdc,
+        w_label.as_ptr(),
+        -1,
+        &mut text_rc,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+    );
+
+    SelectObject(hdc, old_font);
+    SelectObject(hdc, old_brush);
+    SelectObject(hdc, old_pen);
+    DeleteObject(badge_brush as _);
+    DeleteObject(badge_pen as _);
+    DeleteObject(bg_brush as _);
+    DeleteObject(border_pen as _);
+
+    if focused {
+        let focus_rc = RECT {
+            left: rc.left + s(3),
+            top: rc.top + s(3),
+            right: rc.right - s(3),
+            bottom: rc.bottom - s(3),
+        };
+        DrawFocusRect(hdc, &focus_rc);
+    }
+
+    true
 }
 
 unsafe fn add_process_if_missing(list_hwnd: HWND, process_name: &str) {
@@ -775,6 +994,7 @@ unsafe fn build_settings_controls(hwnd: HWND, st: &mut SettingsWindowState) {
 
     st.font_normal = create_ui_font(dpi, 9, false);
     st.font_bold = create_ui_font(dpi, 9, true);
+    st.font_badge = create_ui_font(dpi, 8, true);
     st.font_title = create_ui_font(dpi, 12, true);
 
     let c_static = to_wide("STATIC");
@@ -831,7 +1051,7 @@ unsafe fn build_settings_controls(hwnd: HWND, st: &mut SettingsWindowState) {
     st.sleep_toggle_btn = mk(
         &c_button,
         "",
-        WS_TABSTOP | BS_PUSHBUTTON as u32,
+        WS_TABSTOP | BS_OWNERDRAW as u32,
         28,
         100,
         278,
@@ -842,7 +1062,7 @@ unsafe fn build_settings_controls(hwnd: HWND, st: &mut SettingsWindowState) {
     st.discord_toggle_btn = mk(
         &c_button,
         "",
-        WS_TABSTOP | BS_PUSHBUTTON as u32,
+        WS_TABSTOP | BS_OWNERDRAW as u32,
         318,
         100,
         278,
