@@ -609,6 +609,7 @@ mod tests {
             device_name: "TestPC".to_string(),
             start_with_windows: false,
             start_minimized: false,
+            mcp_enabled: false,
         }
     }
 

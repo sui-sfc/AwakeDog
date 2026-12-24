@@ -43,6 +43,7 @@ pub struct AppSettings {
     pub device_name: String,
     pub start_with_windows: bool,
     pub start_minimized: bool,
+    pub mcp_enabled: bool,
 }
 
 impl Default for AppSettings {
@@ -65,6 +66,7 @@ impl Default for AppSettings {
             device_name: String::new(),
             start_with_windows: false,
             start_minimized: false,
+            mcp_enabled: false,
         }
     }
 }
@@ -105,6 +107,7 @@ impl AppSettings {
             device_name: self.device_name.trim().to_string(),
             start_with_windows: self.start_with_windows,
             start_minimized: self.start_minimized,
+            mcp_enabled: self.mcp_enabled,
         }
     }
 
@@ -290,6 +293,7 @@ mod tests {
             device_name: "  Workstation-01  ".into(),
             start_with_windows: true,
             start_minimized: true,
+            mcp_enabled: true,
         };
 
         store.save(&input).expect("save succeeds");

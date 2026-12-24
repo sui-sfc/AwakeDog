@@ -35,10 +35,13 @@ use crate::core::bot_protocol::{
 };
 use crate::core::coordinator::{AwakeCoordinator, AwakeState, MonitorSnapshot, SystemClock};
 use crate::core::discord::{is_valid_bot_token, DiscordTarget, NotificationResult};
+use crate::core::matcher;
+use crate::core::mcp::{IpcRequest, IpcResponse, McpStatusPayload};
 use crate::core::settings::{AppSettings, DiscordMode, SettingsStore};
 use crate::core::time_fmt::{format_local_hms, now_epoch_secs};
 use crate::platform::discord_bot::{BotConnectionState, BotGatewaySignal, DiscordBotRunner};
 use crate::platform::icon::create_state_icon;
+use crate::platform::mcp_ipc::{McpIpcRequestEnvelope, McpIpcServer};
 use crate::platform::process::WindowsProcessScanner;
 use crate::platform::settings_ui::{SettingsWindow, UiAction};
 use crate::platform::shutdown;
@@ -57,6 +60,7 @@ const WM_APP_UI_ACTION: u32 = WM_APP + 2;
 const WM_APP_WORKER_EVENT: u32 = WM_APP + 3;
 const WM_APP_SHOW_SETTINGS: u32 = WM_APP + 4;
 const WM_APP_BOT_SIGNAL: u32 = WM_APP + 5;
+const WM_APP_MCP_REQUEST: u32 = WM_APP + 6;
 
 const IDM_STATUS: usize = 1001;
 const IDM_OPEN_SETTINGS: usize = 1002;
@@ -66,12 +70,15 @@ const IDM_CHECK_NOW: usize = 1005;
 const IDM_EXIT: usize = 1006;
 
 enum WorkerCommand {
-    Poll,
+    Poll {
+        reply_mcp: Option<(Sender<IpcResponse>, AppSettings, String)>,
+    },
     UpdateSettings {
         settings: AppSettings,
         stop_reason: Option<String>,
         suppress_state_notification: bool,
         reply_interaction: Option<(DiscordInteraction, String, bool)>,
+        reply_mcp: Option<(Sender<IpcResponse>, String)>,
     },
     SendTest {
         target: DiscordTarget,
@@ -111,6 +118,10 @@ struct TrayState {
     bot_signal_tx: Sender<BotGatewaySignal>,
     bot_signal_rx: Receiver<BotGatewaySignal>,
     bot_runner: Option<DiscordBotRunner>,
+
+    mcp_req_tx: Sender<McpIpcRequestEnvelope>,
+    mcp_req_rx: Receiver<McpIpcRequestEnvelope>,
+    mcp_server: Option<McpIpcServer>,
 
     settings_window: Option<SettingsWindow>,
 }
@@ -181,6 +192,7 @@ pub fn run_tray_app(start_minimized: bool, show_event: HANDLE) {
     let (worker_tx, worker_rx) = mpsc::channel();
     let (worker_event_tx, worker_event_rx) = mpsc::channel();
     let (bot_signal_tx, bot_signal_rx) = mpsc::channel();
+    let (mcp_req_tx, mcp_req_rx) = mpsc::channel();
     let poll_in_flight = Arc::new(AtomicBool::new(false));
     let shutting_down = Arc::new(AtomicBool::new(false));
 
@@ -211,6 +223,9 @@ pub fn run_tray_app(start_minimized: bool, show_event: HANDLE) {
         bot_signal_tx,
         bot_signal_rx,
         bot_runner: None,
+        mcp_req_tx,
+        mcp_req_rx,
+        mcp_server: None,
         settings_window: None,
     });
 
@@ -226,8 +241,9 @@ pub fn run_tray_app(start_minimized: bool, show_event: HANDLE) {
         );
     }
 
-    // Start Discord Bot Gateway if Bot mode is configured.
+    // Start Discord Bot Gateway and MCP IPC server if configured.
     sync_bot_runner(&mut state);
+    sync_mcp_server(&mut state);
 
     // Listen for second-instance activation signal.
     if !show_event.is_null() {
@@ -266,6 +282,9 @@ pub fn run_tray_app(start_minimized: bool, show_event: HANDLE) {
         shutting_down.store(true, Ordering::SeqCst);
         KillTimer(hwnd, POLL_TIMER_ID);
         remove_tray_icon(hwnd);
+        if let Some(mut mcp) = state.mcp_server.take() {
+            mcp.stop();
+        }
         if let Some(mut bot) = state.bot_runner.take() {
             bot.stop();
         }
@@ -335,6 +354,20 @@ fn sync_bot_runner(state: &mut TrayState) {
     ));
 }
 
+fn sync_mcp_server(state: &mut TrayState) {
+    if state.current_settings.mcp_enabled {
+        if state.mcp_server.is_none() {
+            state.mcp_server = Some(McpIpcServer::start(
+                state.hwnd,
+                WM_APP_MCP_REQUEST,
+                state.mcp_req_tx.clone(),
+            ));
+        }
+    } else if let Some(mut server) = state.mcp_server.take() {
+        server.stop();
+    }
+}
+
 fn spawn_worker(
     tray_hwnd_raw: isize,
     initial_settings: AppSettings,
@@ -355,9 +388,15 @@ fn spawn_worker(
 
             for cmd in rx {
                 match cmd {
-                    WorkerCommand::Poll => {
+                    WorkerCommand::Poll { reply_mcp } => {
                         let snap = coordinator.poll();
-                        poll_in_flight.store(false, Ordering::SeqCst);
+                        if reply_mcp.is_none() {
+                            poll_in_flight.store(false, Ordering::SeqCst);
+                        }
+                        if let Some((tx, settings_snapshot, message)) = reply_mcp {
+                            let payload = McpStatusPayload::from_snapshot(&snap, &settings_snapshot);
+                            let _ = tx.send(IpcResponse::ok(message, payload));
+                        }
                         let _ = event_tx.send(WorkerEvent::Snapshot(snap));
                         unsafe {
                             PostMessageW(tray_hwnd_raw as HWND, WM_APP_WORKER_EVENT, 0, 0);
@@ -368,9 +407,11 @@ fn spawn_worker(
                         stop_reason,
                         suppress_state_notification,
                         reply_interaction,
+                        reply_mcp,
                     } => {
                         let device_name = settings.effective_device_name();
                         let allow_shutdown = settings.allow_remote_shutdown;
+                        let settings_for_mcp = settings.clone();
                         let snap = coordinator.update_settings_with_options(
                             settings,
                             stop_reason.as_deref(),
@@ -389,6 +430,10 @@ fn spawn_worker(
                                 &interaction.token,
                                 &body,
                             );
+                        }
+                        if let Some((tx, message)) = reply_mcp {
+                            let payload = McpStatusPayload::from_snapshot(&snap, &settings_for_mcp);
+                            let _ = tx.send(IpcResponse::ok(message, payload));
                         }
                         let _ = event_tx.send(WorkerEvent::Snapshot(snap));
                         unsafe {
@@ -429,7 +474,11 @@ fn enqueue_poll(state: &TrayState) {
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .is_ok()
     {
-        if state.worker_tx.send(WorkerCommand::Poll).is_err() {
+        if state
+            .worker_tx
+            .send(WorkerCommand::Poll { reply_mcp: None })
+            .is_err()
+        {
             state.poll_in_flight.store(false, Ordering::SeqCst);
         }
     }
@@ -556,6 +605,12 @@ unsafe extern "system" fn tray_wnd_proc(
                 }
                 return 0;
             }
+            WM_APP_MCP_REQUEST => {
+                while let Ok(env) = state.mcp_req_rx.try_recv() {
+                    handle_mcp_request(state, env);
+                }
+                return 0;
+            }
             WM_APP_SHOW_SETTINGS => {
                 open_settings_window(state);
                 return 0;
@@ -573,6 +628,135 @@ unsafe extern "system" fn tray_wnd_proc(
     }
 
     DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+fn handle_mcp_request(state: &mut TrayState, env: McpIpcRequestEnvelope) {
+    if !state.current_settings.mcp_enabled {
+        let _ = env
+            .reply_tx
+            .send(IpcResponse::err("MCP サーバー連携は設定で無効になっています。"));
+        return;
+    }
+
+    match env.request {
+        IpcRequest::GetStatus => {
+            let payload =
+                McpStatusPayload::from_snapshot(&state.current_snapshot, &state.current_settings);
+            let _ = env
+                .reply_tx
+                .send(IpcResponse::ok("現在のステータスを取得しました。", payload));
+        }
+        IpcRequest::SetSleepPrevention { enabled } => {
+            state.current_settings.sleep_prevention_enabled = enabled;
+            let _ = state.settings_store.save(&state.current_settings);
+            if let Some(win) = &mut state.settings_window {
+                win.load_settings(&state.current_settings);
+            }
+            let msg = if enabled {
+                "スリープ防止をオンにしました。".to_string()
+            } else {
+                "スリープ防止をオフにしました。".to_string()
+            };
+            let _ = state.worker_tx.send(WorkerCommand::UpdateSettings {
+                settings: state.current_settings.clone(),
+                stop_reason: if enabled { None } else { Some(msg.clone()) },
+                suppress_state_notification: false,
+                reply_interaction: None,
+                reply_mcp: Some((env.reply_tx, msg)),
+            });
+        }
+        IpcRequest::SetDiscordNotification { enabled } => {
+            state.current_settings.discord_webhook_enabled = enabled;
+            let _ = state.settings_store.save(&state.current_settings);
+            if let Some(win) = &mut state.settings_window {
+                win.load_settings(&state.current_settings);
+            }
+            let msg = if enabled {
+                "Discord 通知をオンにしました。".to_string()
+            } else {
+                "Discord 通知をオフにしました。".to_string()
+            };
+            let _ = state.worker_tx.send(WorkerCommand::UpdateSettings {
+                settings: state.current_settings.clone(),
+                stop_reason: None,
+                suppress_state_notification: false,
+                reply_interaction: None,
+                reply_mcp: Some((env.reply_tx, msg)),
+            });
+        }
+        IpcRequest::AddTargetProcess { process_name } => {
+            let formatted = matcher::format_display_name(&process_name);
+            let key = matcher::normalize_key(&formatted);
+            if key.is_empty() {
+                let _ = env
+                    .reply_tx
+                    .send(IpcResponse::err("有効なプロセス名を指定してください。"));
+                return;
+            }
+            let already_exists = state
+                .current_settings
+                .target_processes
+                .iter()
+                .any(|p| matcher::normalize_key(p).eq_ignore_ascii_case(&key));
+            if !already_exists {
+                state.current_settings.target_processes.push(formatted.clone());
+                state.current_settings = state.current_settings.normalized();
+                let _ = state.settings_store.save(&state.current_settings);
+                if let Some(win) = &mut state.settings_window {
+                    win.load_settings(&state.current_settings);
+                }
+            }
+            let msg = if already_exists {
+                format!("{formatted} はすでに監視対象に登録されています。")
+            } else {
+                format!("{formatted} を監視対象に追加しました。")
+            };
+            let _ = state.worker_tx.send(WorkerCommand::UpdateSettings {
+                settings: state.current_settings.clone(),
+                stop_reason: None,
+                suppress_state_notification: false,
+                reply_interaction: None,
+                reply_mcp: Some((env.reply_tx, msg)),
+            });
+        }
+        IpcRequest::RemoveTargetProcess { process_name } => {
+            let formatted = matcher::format_display_name(&process_name);
+            let key = matcher::normalize_key(&formatted);
+            let before = state.current_settings.target_processes.len();
+            state
+                .current_settings
+                .target_processes
+                .retain(|p| !matcher::normalize_key(p).eq_ignore_ascii_case(&key));
+            let removed = state.current_settings.target_processes.len() < before;
+            if removed {
+                let _ = state.settings_store.save(&state.current_settings);
+                if let Some(win) = &mut state.settings_window {
+                    win.load_settings(&state.current_settings);
+                }
+            }
+            let msg = if removed {
+                format!("{formatted} を監視対象から削除しました。")
+            } else {
+                format!("{formatted} は監視対象に登録されていませんでした。")
+            };
+            let _ = state.worker_tx.send(WorkerCommand::UpdateSettings {
+                settings: state.current_settings.clone(),
+                stop_reason: None,
+                suppress_state_notification: false,
+                reply_interaction: None,
+                reply_mcp: Some((env.reply_tx, msg)),
+            });
+        }
+        IpcRequest::CheckNow => {
+            let _ = state.worker_tx.send(WorkerCommand::Poll {
+                reply_mcp: Some((
+                    env.reply_tx,
+                    state.current_settings.clone(),
+                    "最新状態を再チェックしました。".to_string(),
+                )),
+            });
+        }
+    }
 }
 
 fn handle_bot_interaction(state: &mut TrayState, interaction: DiscordInteraction) {
@@ -612,6 +796,7 @@ fn handle_bot_interaction(state: &mut TrayState, interaction: DiscordInteraction
                 stop_reason: Some(headline.clone()),
                 suppress_state_notification: true,
                 reply_interaction: Some((interaction, headline, allow_shutdown)),
+                reply_mcp: None,
             });
         }
         BotAction::SleepOn => {
@@ -626,6 +811,7 @@ fn handle_bot_interaction(state: &mut TrayState, interaction: DiscordInteraction
                 stop_reason: None,
                 suppress_state_notification: true,
                 reply_interaction: Some((interaction, headline, allow_shutdown)),
+                reply_mcp: None,
             });
         }
         BotAction::ShutdownAsk => {
@@ -729,12 +915,14 @@ unsafe fn handle_ui_action(state: &mut TrayState, action: UiAction) {
             );
 
             sync_bot_runner(state);
+            sync_mcp_server(state);
 
             let _ = state.worker_tx.send(WorkerCommand::UpdateSettings {
                 settings: new_settings.clone(),
                 stop_reason: None,
                 suppress_state_notification: false,
                 reply_interaction: None,
+                reply_mcp: None,
             });
 
             if let Some(win) = &mut state.settings_window {
@@ -783,6 +971,7 @@ fn apply_toggle_sleep(state: &mut TrayState, enabled: bool) {
         stop_reason: None,
         suppress_state_notification: false,
         reply_interaction: None,
+        reply_mcp: None,
     });
 }
 
@@ -794,6 +983,7 @@ fn apply_toggle_discord(state: &mut TrayState, enabled: bool) {
         stop_reason: None,
         suppress_state_notification: false,
         reply_interaction: None,
+        reply_mcp: None,
     });
 }
 

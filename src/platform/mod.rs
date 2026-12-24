@@ -3,6 +3,8 @@ pub mod discord_bot;
 #[cfg(windows)]
 pub mod icon;
 #[cfg(windows)]
+pub mod mcp_ipc;
+#[cfg(windows)]
 pub mod picker;
 #[cfg(windows)]
 pub mod process;

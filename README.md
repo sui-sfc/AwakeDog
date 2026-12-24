@@ -33,6 +33,10 @@
 - **PC 側からもいつでも途中でオン／オフ切り替え**
   - **スリープ防止** と **Discord 通知** のそれぞれを、タスクトレイの右クリックメニューまたは設定画面の上部ボタンから、いつでもワンクリックでオン／オフできます。
 
+- **MCP サーバー連携（AI から操作）**
+  - `AwakeDog.exe --mcp` を MCP クライアント（Claude Desktop / Cursor / Antigravity など）に登録することで、AI から AwakeDog の状態確認・スリープ防止の ON/OFF・Discord 通知の ON/OFF・監視対象アプリの追加／削除を行えます。
+  - ローカル専用（同一ユーザーの Windows Named Pipe、`PIPE_REJECT_REMOTE_CLIENTS` 指定）で通信し、設定画面で **「MCP サーバー連携を有効にする」** をオンにした場合のみ受け付けます（デフォルトはオフ、PC シャットダウンは非公開）。
+
 ## ダウンロード
 
 Windows 向けの最新バージョンは以下からダウンロードできます（ブラウザの警告を避けやすい ZIP 版の利用を推奨します）。
@@ -66,6 +70,31 @@ Windows 向けの最新バージョンは以下からダウンロードできま
 - **Discord 通知を有効にする** — チェックを外すとスリープ防止を保ったまま Discord への通知だけを停止します
 - **今すぐチェック** — 対象アプリの起動状況をすぐに再確認します
 - **終了** — スリープ防止を解除して AwakeDog を終了します
+
+### MCP サーバー連携（AI から AwakeDog を操作する）
+
+1. 常駐中の AwakeDog の設定画面で **「MCP サーバー連携を有効にする」** にチェックを入れ、**「保存して適用」** をクリックします。
+2. お使いの MCP クライアントの設定ファイル（例: Claude Desktop の `claude_desktop_config.json`）に以下を追加します。
+
+```json
+{
+  "mcpServers": {
+    "awakedog": {
+      "command": "C:\\path\\to\\AwakeDog.exe",
+      "args": ["--mcp"]
+    }
+  }
+}
+```
+
+#### 利用できる MCP ツール
+
+- `get_status` — 現在の状態（スリープ防止中 / 待機中 / オフ）、監視対象アプリ、検出中アプリ、連続防止時間を取得
+- `set_sleep_prevention` — スリープ防止の ON / OFF を切り替え（`enabled: boolean`）
+- `set_discord_notification` — Discord 通知の ON / OFF を切り替え（`enabled: boolean`）
+- `add_target_process` — 監視対象アプリを追加（`process_name: string`）
+- `remove_target_process` — 監視対象アプリを削除（`process_name: string`）
+- `check_now` — 実行中プロセスの監視を即座に再チェック
 
 ## ライセンス
 

@@ -12,8 +12,15 @@ fn main() {
         CreateEventW, CreateMutexW, OpenEventW, SetEvent, EVENT_MODIFY_STATE,
     };
 
+    use crate::platform::mcp_ipc;
     use crate::platform::tray::run_tray_app;
     use crate::platform::win_util::to_wide;
+
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|arg| arg.eq_ignore_ascii_case("--mcp")) {
+        mcp_ipc::run_mcp_stdio_server();
+        return;
+    }
 
     let mutex_name = to_wide(r"Local\AwakeDog_SingleInstance_Mutex");
     let event_name = to_wide(r"Local\AwakeDog_ShowWindow_Event");

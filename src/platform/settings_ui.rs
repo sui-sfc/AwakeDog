@@ -78,6 +78,7 @@ const ID_FOLDER_BTN: i32 = 326;
 const ID_CHECK_NOW_BTN: i32 = 327;
 const ID_SAVE_BTN: i32 = 328;
 const ID_HIDE_BTN: i32 = 329;
+const ID_MCP_ENABLED_CHK: i32 = 330;
 
 static REGISTER_SETTINGS_CLASS: Once = Once::new();
 
@@ -125,6 +126,7 @@ struct SettingsWindowState {
     display_chk_hwnd: HWND,
     startup_chk_hwnd: HWND,
     minimized_chk_hwnd: HWND,
+    mcp_enabled_chk_hwnd: HWND,
     poll_edit_hwnd: HWND,
 
     // Discord settings
@@ -205,6 +207,7 @@ impl SettingsWindow {
             display_chk_hwnd: null_mut(),
             startup_chk_hwnd: null_mut(),
             minimized_chk_hwnd: null_mut(),
+            mcp_enabled_chk_hwnd: null_mut(),
             poll_edit_hwnd: null_mut(),
             mode_webhook_radio: null_mut(),
             mode_bot_radio: null_mut(),
@@ -225,7 +228,7 @@ impl SettingsWindow {
 
         let dpi = window_dpi(tray_hwnd);
         let width = scale_dpi(660, dpi);
-        let height = scale_dpi(802, dpi);
+        let height = scale_dpi(828, dpi);
         let title = to_wide("AwakeDog — スリープ防止 & Discord 通知 / Bot 遠隔操作");
 
         let state_ptr: *mut SettingsWindowState = &mut *state;
@@ -293,6 +296,7 @@ impl SettingsWindow {
             set_checked(self.state.display_chk_hwnd, s.prevent_display_sleep);
             set_checked(self.state.startup_chk_hwnd, s.start_with_windows);
             set_checked(self.state.minimized_chk_hwnd, s.start_minimized);
+            set_checked(self.state.mcp_enabled_chk_hwnd, s.mcp_enabled);
             set_window_text(
                 self.state.poll_edit_hwnd,
                 &s.poll_interval_seconds.to_string(),
@@ -751,6 +755,7 @@ unsafe fn collect_settings(state: &SettingsWindowState) -> AppSettings {
         device_name: get_window_text(state.device_edit_hwnd).trim().to_string(),
         start_with_windows: is_checked(state.startup_chk_hwnd),
         start_minimized: is_checked(state.minimized_chk_hwnd),
+        mcp_enabled: is_checked(state.mcp_enabled_chk_hwnd),
     }
     .normalized()
 }
@@ -1079,7 +1084,7 @@ unsafe fn build_settings_controls(hwnd: HWND, st: &mut SettingsWindowState) {
         14,
         144,
         616,
-        232,
+        258,
         0,
         st.font_bold,
     );
@@ -1214,13 +1219,25 @@ unsafe fn build_settings_controls(hwnd: HWND, st: &mut SettingsWindowState) {
         st.font_normal,
     );
 
+    st.mcp_enabled_chk_hwnd = mk(
+        &c_button,
+        "MCP サーバー連携を有効にする（AI から状態確認・ON/OFF 制御を許可）",
+        WS_TABSTOP | BS_AUTOCHECKBOX as u32,
+        28,
+        371,
+        560,
+        22,
+        ID_MCP_ENABLED_CHK,
+        st.font_normal,
+    );
+
     // --- Group 3: Discord Webhook / Bot Settings ---
     mk(
         &c_button,
         "Discord 通知・Bot 遠隔操作設定（対象アプリ起動中のみ定期送信）",
         BS_GROUPBOX as u32,
         14,
-        384,
+        410,
         616,
         328,
         0,
@@ -1232,7 +1249,7 @@ unsafe fn build_settings_controls(hwnd: HWND, st: &mut SettingsWindowState) {
         "Webhook モード（通知のみ）",
         WS_GROUP | WS_TABSTOP | BS_AUTORADIOBUTTON as u32,
         28,
-        406,
+        432,
         214,
         22,
         ID_MODE_WEBHOOK,
@@ -1243,7 +1260,7 @@ unsafe fn build_settings_controls(hwnd: HWND, st: &mut SettingsWindowState) {
         "Bot モード（ボタン & /awakedog で Discord から遠隔操作）",
         WS_TABSTOP | BS_AUTORADIOBUTTON as u32,
         248,
-        406,
+        432,
         366,
         22,
         ID_MODE_BOT,
@@ -1255,7 +1272,7 @@ unsafe fn build_settings_controls(hwnd: HWND, st: &mut SettingsWindowState) {
         "Webhook URL:",
         0,
         28,
-        437,
+        463,
         96,
         20,
         0,
@@ -1266,7 +1283,7 @@ unsafe fn build_settings_controls(hwnd: HWND, st: &mut SettingsWindowState) {
         "",
         WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL as u32 | ES_PASSWORD as u32,
         126,
-        434,
+        460,
         412,
         24,
         ID_WEBHOOK_EDIT,
@@ -1281,20 +1298,20 @@ unsafe fn build_settings_controls(hwnd: HWND, st: &mut SettingsWindowState) {
         "表示",
         WS_TABSTOP | BS_PUSHBUTTON as u32,
         544,
-        433,
+        459,
         70,
         26,
         ID_WEBHOOK_REVEAL_BTN,
         st.font_normal,
     );
 
-    mk(&c_static, "Bot Token:", 0, 28, 467, 96, 20, 0, st.font_normal);
+    mk(&c_static, "Bot Token:", 0, 28, 493, 96, 20, 0, st.font_normal);
     st.bot_token_edit_hwnd = mk(
         &c_edit,
         "",
         WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL as u32 | ES_PASSWORD as u32,
         126,
-        464,
+        490,
         412,
         24,
         ID_BOT_TOKEN_EDIT,
@@ -1309,7 +1326,7 @@ unsafe fn build_settings_controls(hwnd: HWND, st: &mut SettingsWindowState) {
         "表示",
         WS_TABSTOP | BS_PUSHBUTTON as u32,
         544,
-        463,
+        489,
         70,
         26,
         ID_BOT_TOKEN_REVEAL_BTN,
@@ -1321,7 +1338,7 @@ unsafe fn build_settings_controls(hwnd: HWND, st: &mut SettingsWindowState) {
         "チャンネル ID:",
         0,
         28,
-        497,
+        523,
         96,
         20,
         0,
@@ -1332,7 +1349,7 @@ unsafe fn build_settings_controls(hwnd: HWND, st: &mut SettingsWindowState) {
         "",
         WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL as u32,
         126,
-        494,
+        520,
         214,
         24,
         ID_CHANNEL_ID_EDIT,
@@ -1345,7 +1362,7 @@ unsafe fn build_settings_controls(hwnd: HWND, st: &mut SettingsWindowState) {
         "※ 許可サーバー・ユーザー以外は全て無視",
         0,
         348,
-        497,
+        523,
         266,
         20,
         0,
@@ -1357,7 +1374,7 @@ unsafe fn build_settings_controls(hwnd: HWND, st: &mut SettingsWindowState) {
         "許可サーバーID:",
         0,
         28,
-        527,
+        553,
         96,
         20,
         0,
@@ -1368,7 +1385,7 @@ unsafe fn build_settings_controls(hwnd: HWND, st: &mut SettingsWindowState) {
         "",
         WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL as u32,
         126,
-        524,
+        550,
         186,
         24,
         ID_ALLOWED_GUILDS_EDIT,
@@ -1381,7 +1398,7 @@ unsafe fn build_settings_controls(hwnd: HWND, st: &mut SettingsWindowState) {
         "許可ユーザーID:",
         0,
         320,
-        527,
+        553,
         100,
         20,
         0,
@@ -1392,7 +1409,7 @@ unsafe fn build_settings_controls(hwnd: HWND, st: &mut SettingsWindowState) {
         "",
         WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL as u32,
         422,
-        524,
+        550,
         192,
         24,
         ID_ALLOWED_USERS_EDIT,
@@ -1405,7 +1422,7 @@ unsafe fn build_settings_controls(hwnd: HWND, st: &mut SettingsWindowState) {
         "Discord からの PC シャットダウンを許可する（確認ボタン＋30秒猶予付き）",
         WS_TABSTOP | BS_AUTOCHECKBOX as u32,
         28,
-        556,
+        582,
         586,
         22,
         ID_ALLOW_SHUTDOWN_CHK,
@@ -1417,7 +1434,7 @@ unsafe fn build_settings_controls(hwnd: HWND, st: &mut SettingsWindowState) {
         "定期通知間隔:",
         0,
         28,
-        587,
+        613,
         96,
         20,
         0,
@@ -1428,20 +1445,20 @@ unsafe fn build_settings_controls(hwnd: HWND, st: &mut SettingsWindowState) {
         "30",
         WS_BORDER | WS_TABSTOP | ES_NUMBER as u32,
         126,
-        584,
+        610,
         64,
         22,
         ID_DISCORD_INTERVAL_EDIT,
         st.font_normal,
     );
-    mk(&c_static, "分ごと", 0, 196, 587, 56, 20, 0, st.font_normal);
+    mk(&c_static, "分ごと", 0, 196, 613, 56, 20, 0, st.font_normal);
 
     st.notify_state_chk_hwnd = mk(
         &c_button,
         "スリープ防止の開始・終了時にも通知する",
         WS_TABSTOP | BS_AUTOCHECKBOX as u32,
         264,
-        584,
+        610,
         348,
         22,
         ID_NOTIFY_STATE_CHK,
@@ -1453,7 +1470,7 @@ unsafe fn build_settings_controls(hwnd: HWND, st: &mut SettingsWindowState) {
         "表示する PC 名:",
         0,
         28,
-        617,
+        643,
         96,
         20,
         0,
@@ -1464,7 +1481,7 @@ unsafe fn build_settings_controls(hwnd: HWND, st: &mut SettingsWindowState) {
         "",
         WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL as u32,
         126,
-        614,
+        640,
         488,
         24,
         ID_DEVICE_EDIT,
@@ -1477,13 +1494,13 @@ unsafe fn build_settings_controls(hwnd: HWND, st: &mut SettingsWindowState) {
         "テスト通知を送信",
         WS_TABSTOP | BS_PUSHBUTTON as u32,
         28,
-        648,
+        674,
         142,
         28,
         ID_TEST_BTN,
         st.font_normal,
     );
-    st.test_result_hwnd = mk(&c_static, "", 0, 180, 652, 434, 48, 0, st.font_normal);
+    st.test_result_hwnd = mk(&c_static, "", 0, 180, 678, 434, 48, 0, st.font_normal);
 
     // --- Footer ---
     mk(
@@ -1491,7 +1508,7 @@ unsafe fn build_settings_controls(hwnd: HWND, st: &mut SettingsWindowState) {
         "設定フォルダ",
         WS_TABSTOP | BS_PUSHBUTTON as u32,
         14,
-        722,
+        748,
         104,
         30,
         ID_FOLDER_BTN,
@@ -1502,21 +1519,21 @@ unsafe fn build_settings_controls(hwnd: HWND, st: &mut SettingsWindowState) {
         "今すぐチェック",
         WS_TABSTOP | BS_PUSHBUTTON as u32,
         124,
-        722,
+        748,
         110,
         30,
         ID_CHECK_NOW_BTN,
         st.font_normal,
     );
 
-    st.save_feedback_hwnd = mk(&c_static, "", 0, 242, 728, 152, 22, 0, st.font_normal);
+    st.save_feedback_hwnd = mk(&c_static, "", 0, 242, 754, 152, 22, 0, st.font_normal);
 
     mk(
         &c_button,
         "保存して適用",
         WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
         400,
-        722,
+        748,
         118,
         30,
         ID_SAVE_BTN,
@@ -1527,7 +1544,7 @@ unsafe fn build_settings_controls(hwnd: HWND, st: &mut SettingsWindowState) {
         "トレイにしまう",
         WS_TABSTOP | BS_PUSHBUTTON as u32,
         524,
-        722,
+        748,
         106,
         30,
         ID_HIDE_BTN,
